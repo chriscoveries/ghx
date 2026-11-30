@@ -216,7 +216,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	conn.SetReadDeadline(time.Time{})
 
 	resp := s.handler.Handle(&req)
-	if len(resp.Stdout)+len(resp.Stderr) > executor.MaxOutputBytes {
+	if !protocol.ExecResponseFits(resp.Stdout, resp.Stderr, resp.ExitCode) {
 		resp = &protocol.Response{ExitCode: 1, Stderr: []byte(executor.OutputLimitMessage)}
 	}
 	conn.SetWriteDeadline(time.Now().Add(30 * time.Second))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/brunoborges/ghx/src/internal/authenv"
+	"github.com/brunoborges/ghx/src/internal/protocol"
 )
 
 // Result holds the output of a gh command execution.
@@ -23,10 +24,11 @@ type Result struct {
 	OutputLimitExceeded bool          `json:"-"`
 }
 
-// MaxOutputBytes leaves room for base64 and the JSON envelope in a 10 MiB IPC frame.
-const MaxOutputBytes = 7 << 20
+// MaxOutputBytes is the raw upper bound from the installed client's 10 MiB
+// frame. The daemon checks the JSON envelope and base64 padding separately.
+const MaxOutputBytes = protocol.MaxMessageSize / 4 * 3
 
-const OutputLimitMessage = "ghx: combined gh output exceeded 7 MiB\n"
+const OutputLimitMessage = "ghx: combined gh output exceeds the 10 MiB encoded response limit\n"
 
 var errOutputLimit = errors.New("gh output limit exceeded")
 
