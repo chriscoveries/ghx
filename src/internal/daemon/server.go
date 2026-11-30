@@ -18,6 +18,7 @@ import (
 	"github.com/brunoborges/ghx/src/internal/cache"
 	"github.com/brunoborges/ghx/src/internal/config"
 	"github.com/brunoborges/ghx/src/internal/dashboard"
+	"github.com/brunoborges/ghx/src/internal/executor"
 	"github.com/brunoborges/ghx/src/internal/ghcli"
 	"github.com/brunoborges/ghx/src/internal/ipc"
 	"github.com/brunoborges/ghx/src/internal/metrics"
@@ -27,6 +28,7 @@ import (
 // ghPathRefreshInterval is how often the daemon re-resolves the gh binary path.
 // This ensures the daemon picks up gh upgrades without requiring a restart.
 const ghPathRefreshInterval = 1 * time.Minute
+const shutdownTimeout = 8 * time.Second
 
 // Server is the ghxd daemon.
 type Server struct {
@@ -34,6 +36,7 @@ type Server struct {
 	cache        *cache.Cache
 	stats        *metrics.Stats
 	handler      *Handler
+	cancel       context.CancelFunc
 	ln           net.Listener
 	httpSrv      *http.Server
 	done         chan struct{}
@@ -50,12 +53,15 @@ func NewServer(cfg *config.Config, version string, resolvedGHPath string) *Serve
 	classifier := allowlist.NewClassifier(cfg.AdditionalCache)
 	handler := NewHandler(cfg, c, classifier, stats)
 	handler.SetGHPath(resolvedGHPath)
+	ctx, cancel := context.WithCancel(context.Background())
+	handler.ctx = ctx
 
 	return &Server{
 		cfg:     cfg,
 		cache:   c,
 		stats:   stats,
 		handler: handler,
+		cancel:  cancel,
 		done:    make(chan struct{}),
 		version: version,
 	}
@@ -158,8 +164,7 @@ func (s *Server) Run() error {
 		if err != nil {
 			select {
 			case <-s.done:
-				s.wg.Wait()
-				return nil
+				return s.waitForWorkers()
 			default:
 				log.Printf("accept error: %v", err)
 				continue
@@ -171,9 +176,27 @@ func (s *Server) Run() error {
 	}
 }
 
+func (s *Server) waitForWorkers() error {
+	drained := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(shutdownTimeout)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("daemon shutdown timed out after %s", shutdownTimeout)
+	}
+}
+
 func (s *Server) handleConn(conn net.Conn) {
 	defer s.wg.Done()
 	defer conn.Close()
+	stopClose := context.AfterFunc(s.handler.ctx, func() { conn.Close() })
+	defer stopClose()
 
 	// Short read deadline guards against clients that connect but never send a
 	// request (e.g. health-check probes from IsRunning that close immediately).
@@ -188,13 +211,15 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
-	// Remove all deadlines before executing the command. Long-running gh commands
-	// (multi-minute GraphQL queries, large JSON payloads) must not be cut off by
-	// a fixed socket timeout, which would cause the client to fall back to direct
-	// execution and silently double-spend API quota.
-	conn.SetDeadline(time.Time{})
+	// Commands have no socket deadline during execution. Once a result is
+	// ready, a client that stops reading may only retain it for a bounded time.
+	conn.SetReadDeadline(time.Time{})
 
 	resp := s.handler.Handle(&req)
+	if len(resp.Stdout)+len(resp.Stderr) > executor.MaxOutputBytes {
+		resp = &protocol.Response{ExitCode: 1, Stderr: []byte(executor.OutputLimitMessage)}
+	}
+	conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 
 	// Check for shutdown request
 	if req.Type == protocol.TypeShutdown {
@@ -304,6 +329,7 @@ func (s *Server) startHTTP() {
 func (s *Server) Shutdown() {
 	s.shutdownOnce.Do(func() {
 		close(s.done)
+		s.cancel()
 
 		s.lifecycleMu.Lock()
 		ln, httpSrv := s.ln, s.httpSrv

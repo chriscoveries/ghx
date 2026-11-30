@@ -1,15 +1,67 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/brunoborges/ghx/src/internal/authenv"
 )
+
+func TestExecuteCancelsAtCombinedOutputLimit(t *testing.T) {
+	for _, mode := range []string{"stdout", "stderr", "combined", "exact"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("GHX_TEST_OUTPUT_MODE", mode)
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			result := Execute(ctx, os.Args[0], []string{"-test.run=^TestOutputProcess$"}, "", nil)
+			if ctx.Err() != nil {
+				t.Fatal("gh had to be stopped by the test deadline")
+			}
+			if mode == "exact" {
+				if result.ExitCode != 0 || result.OutputLimitExceeded ||
+					len(result.Stdout)+len(result.Stderr) != MaxOutputBytes {
+					t.Fatalf("exact limit: exit=%d exceeded=%v stdout=%d stderr=%d",
+						result.ExitCode, result.OutputLimitExceeded, len(result.Stdout), len(result.Stderr))
+				}
+				return
+			}
+			if result.ExitCode != 1 || !result.OutputLimitExceeded ||
+				len(result.Stdout) != 0 || string(result.Stderr) != OutputLimitMessage {
+				t.Fatalf("limit: exit=%d exceeded=%v stdout=%d stderr=%d",
+					result.ExitCode, result.OutputLimitExceeded, len(result.Stdout), len(result.Stderr))
+			}
+		})
+	}
+}
+
+func TestOutputProcess(t *testing.T) {
+	mode := os.Getenv("GHX_TEST_OUTPUT_MODE")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "stdout":
+		os.Stdout.Write(bytes.Repeat([]byte{'a'}, MaxOutputBytes+1))
+	case "stderr":
+		os.Stderr.Write(bytes.Repeat([]byte{'b'}, MaxOutputBytes+1))
+	case "combined", "exact":
+		os.Stdout.Write(bytes.Repeat([]byte{'a'}, MaxOutputBytes/2))
+		os.Stderr.Write(bytes.Repeat([]byte{'b'}, MaxOutputBytes/2))
+		if mode == "exact" {
+			os.Exit(0)
+		}
+		os.Stderr.Write([]byte{'!'})
+	}
+	// A full read alone must not wait for this process to exit.
+	time.Sleep(time.Minute)
+	os.Exit(1)
+}
 
 func TestExecute_WorkDir(t *testing.T) {
 	dir := t.TempDir()

@@ -157,6 +157,10 @@ func (h *Handler) handleConditionalList(req *protocol.Request, s *resource.Shape
 		args = append(args, "--header", "If-None-Match: "+old.ETag)
 	}
 	r := h.execGH(args, req.WorkDir, req.AuthEnv)
+	if r.OutputLimitExceeded {
+		h.stats.Record(cmdKey, key, metrics.ResultMiss, time.Since(start).Seconds()*1000)
+		return &protocol.Response{Stderr: r.Stderr, ExitCode: r.ExitCode}
+	}
 	if r.ExitCode != 0 {
 		return nil
 	}
