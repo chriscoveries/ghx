@@ -1,0 +1,70 @@
+name: Verify fleet daemon
+
+on:
+  push:
+    branches: [sol2/ghxd-bounded-output-and-shutdown]
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    if: github.repository == 'chriscoveries/ghx'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+      GOENV: 'off'
+      GOFLAGS: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Go toolchain
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/go1.26.2.linux-amd64.tar.gz"
+          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 180 \
+            --output "$archive" https://go.dev/dl/go1.26.2.linux-amd64.tar.gz
+          printf '990e6b4bbba816dc3ee129eaeaf4b42f17c2800b88a2166c265ac1a200262282  %s\n' "$archive" | sha256sum -c -
+          tar -C "$RUNNER_TEMP" -xf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/go/bin" >> "$GITHUB_PATH"
+      - name: Test the exact fleet daemon source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          go test -v -race -count=1 ./...
+      - name: Build and hash the tested daemon
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          output="$RUNNER_TEMP/fleet-daemon"
+          mkdir -- "$output"
+          go build -mod=readonly -trimpath -buildvcs=true \
+            -ldflags "-s -w -X main.version=fleet.6-bounded-${GITHUB_SHA:0:12}" \
+            -o "$output/ghxd" ./src/cmd/ghxd
+          go version -m "$output/ghxd" > "$output/build-info"
+          test "$(awk '$2 ~ /^vcs.revision=/ { print $2 }' "$output/build-info")" = "vcs.revision=$GITHUB_SHA"
+          test "$(awk '$2 ~ /^vcs.modified=/ { print $2 }' "$output/build-info")" = "vcs.modified=false"
+          (cd "$output" && sha256sum ghxd > ghxd.sha256)
+          gzip -n -9 -c "$output/ghxd" > "$output/ghxd-linux-amd64.gz"
+          test "$(wc -c < "$output/ghxd-linux-amd64.gz")" -le 5000000
+          printf 'GHXD_PROOF revision=%s tree=%s sha256=%s\n' "$GITHUB_SHA" \
+            "$(git rev-parse 'HEAD^{tree}')" "$(cut -d ' ' -f 1 "$output/ghxd.sha256")"
+      - name: Upload the named daemon and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ghxd-linux-amd64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/fleet-daemon/ghxd-linux-amd64.gz
+            ${{ runner.temp }}/fleet-daemon/ghxd.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

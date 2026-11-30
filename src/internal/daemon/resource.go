@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"strings"
@@ -49,7 +48,7 @@ func (h *Handler) handleResource(req *protocol.Request, s *resource.Shape, class
 		status = metrics.ResultCoalesced
 	}
 	if result.ExitCode != 0 || !s.Valid(result.Stdout) {
-		if result.ExitCode != 0 && upstreamUnavailable(result.Stderr) {
+		if result.OutputLimitExceeded || (result.ExitCode != 0 && upstreamUnavailable(result.Stderr)) {
 			h.stats.Record(classification.CmdKey, key, status, time.Since(start).Seconds()*1000)
 			return &protocol.Response{Stdout: result.Stdout, Stderr: result.Stderr, ExitCode: result.ExitCode}
 		}
@@ -87,7 +86,7 @@ func (h *Handler) renderResource(req *protocol.Request, s *resource.Shape, body,
 		return &protocol.Response{Stdout: projected, Stderr: stderr, Cached: cached}
 	}
 	r, err := resource.RenderFilter(s, projected, req.AuthEnv, func(args []string, env authenv.Environment) *executor.Result {
-		return h.execute(context.Background(), h.GHPath(), args, req.WorkDir, env)
+		return h.execute(h.ctx, h.GHPath(), args, req.WorkDir, env)
 	})
 	if err != nil {
 		return &protocol.Response{Stderr: []byte("ghx: local renderer: " + err.Error() + "\n"), ExitCode: 1}

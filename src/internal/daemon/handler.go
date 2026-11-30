@@ -27,6 +27,7 @@ type Handler struct {
 	cache      *cache.Cache
 	classifier *allowlist.Classifier
 	stats      *metrics.Stats
+	ctx        context.Context
 
 	// ghPath holds the resolved gh binary path, refreshed periodically.
 	ghPath atomic.Value // stores string
@@ -48,6 +49,7 @@ func NewHandler(cfg *config.Config, c *cache.Cache, cl *allowlist.Classifier, s 
 		cache:      c,
 		classifier: cl,
 		stats:      s,
+		ctx:        context.Background(),
 		inflight:   make(map[string]*call),
 		execute:    executor.Execute,
 	}
@@ -76,7 +78,7 @@ func (h *Handler) execGH(args []string, workDir string, env authenv.Environment)
 			ghPath = newPath
 		}
 	}
-	return h.execute(context.Background(), ghPath, args, workDir, env)
+	return h.execute(h.ctx, ghPath, args, workDir, env)
 }
 
 // reResolveGHPath attempts to find a new gh binary and updates the stored path.
@@ -167,7 +169,8 @@ func (h *Handler) handleExec(req *protocol.Request) *protocol.Response {
 		latency := time.Since(start).Seconds() * 1000
 		h.stats.Record(cmdKey, "", metrics.ResultPassthrough, latency)
 
-		if result.ExitCode == 0 {
+		if result.ExitCode == 0 || result.OutputLimitExceeded {
+			// The command may have changed upstream before the output limit hit.
 			h.invalidateWrite(req)
 		}
 
