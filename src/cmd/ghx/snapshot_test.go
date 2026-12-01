@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,6 +55,11 @@ func TestSnapshotFreshIsOptIn(t *testing.T) {
 	}
 	if _, err := parseSnapshotArgs([]string{"snapshot"}); err == nil {
 		t.Fatal("missing repo accepted")
+	}
+	for _, flags := range [][]string{{"--fresh", "--allow-stale"}, {"--allow-stale", "--fresh"}} {
+		if _, err := parseSnapshotArgs(append([]string{"-R", "o/r"}, flags...)); err == nil {
+			t.Fatalf("contradictory freshness flags accepted: %v", flags)
+		}
 	}
 }
 
@@ -116,14 +123,14 @@ func TestSnapshotFreshIsEncodedInTheProxyCaller(t *testing.T) {
 
 func TestSplitGHResponseFindsBodyAndStaleMarker(t *testing.T) {
 	raw := []byte("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\nX-Ghgate-Stale: true\r\nAge: 412\r\n\r\n{\"data\":{\"repository\":{\"nameWithOwner\":\"o/r\"}}}\n")
-	header, body, ok := splitGHResponse(raw)
-	if !ok {
-		t.Fatal("headers not split from body")
+	header, body, err := splitGHResponse(raw)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if strings.Contains(string(body), "HTTP/2.0") || !strings.HasPrefix(string(body), "{\"data\"") {
 		t.Fatalf("body carries header text: %q", body)
 	}
-	if header["x-ghgate-stale"] != "true" || header["age"] != "412" {
+	if header.Get("X-Ghgate-Stale") != "true" || header.Get("Age") != "412" {
 		t.Fatalf("stale marker lost: %v", header)
 	}
 	if code := staleExit(header, false); code != 3 {
@@ -132,12 +139,41 @@ func TestSplitGHResponseFindsBodyAndStaleMarker(t *testing.T) {
 	if code := staleExit(header, true); code != 0 {
 		t.Fatalf("--allow-stale did not accept, exit %d", code)
 	}
-	// A fresh read passes, and a body with no header block is not mangled.
-	if code := staleExit(map[string]string{"age": "0"}, false); code != 0 {
+	if code := staleExit(http.Header{"Age": {"0"}}, false); code != 0 {
 		t.Fatalf("fresh read refused, exit %d", code)
 	}
-	if _, body, ok := splitGHResponse([]byte("{\"data\":{}}")); ok || string(body) != "{\"data\":{}}" {
-		t.Fatal("a bodyless-header response was split")
+	if _, body, err := splitGHResponse([]byte("{\"data\":{}}")); err == nil || len(body) != 0 {
+		t.Fatal("a response without HTTP headers was accepted")
+	}
+}
+
+func TestSplitGHResponsePreservesDecodedBody(t *testing.T) {
+	body := []byte("{\n  \"data\": {}\n}\n")
+	for _, headers := range []string{
+		"Content-Length: 1\r\n",
+		"Transfer-Encoding: chunked\r\n",
+	} {
+		raw := append([]byte("HTTP/1.1 200 OK\r\n"+headers+"\r\n"), body...)
+		_, got, err := splitGHResponse(raw)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("body was decoded again: headers=%q body=%q err=%v", headers, got, err)
+		}
+	}
+}
+
+func TestSplitGHResponseRejectsAmbiguousStaleMarkers(t *testing.T) {
+	for _, headers := range []string{
+		"X-Ghgate-Stale:\r\n",
+		"X-Ghgate-Stale: TRUE\r\n",
+		"X-Ghgate-Stale: true, false\r\n",
+		"X-Ghgate-Stale: false\r\nX-Ghgate-Stale: false\r\n",
+		"X-Ghgate-Stale: false\r\nx-ghgate-stale: true\r\n",
+		"X-Ghgate-Stale: true\r\n false\r\n",
+	} {
+		_, body, err := splitGHResponse([]byte("HTTP/2.0 200 OK\r\n" + headers + "\r\n{}"))
+		if err == nil || len(body) != 0 {
+			t.Fatalf("ambiguous freshness accepted: headers=%q body=%q err=%v", headers, body, err)
+		}
 	}
 }
 
