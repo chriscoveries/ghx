@@ -308,6 +308,33 @@ GHX_TTL=600 ghx pr list ...    # Default for a daemon started with this environm
 
 The daemon reads environment overrides at startup; a running daemon keeps its current configuration. Configured default and per-command TTLs have a five-minute minimum. A positive per-call `--ttl` is a separate request override.
 
+### Repository snapshots
+
+```bash
+ghx snapshot -R owner/repo --limit 100
+ghx snapshot -R owner/repo --fresh
+ghx snapshot -R owner/repo --allow-stale
+```
+
+`snapshot` makes one batched GraphQL read for the default branch head, open
+pull requests, reviews, files, and head checks. `--limit` accepts 1 through 100
+and defaults to 100. A configured fleet gate shares ordinary reads through
+its cache window. `--fresh` asks the gate to revalidate for an authority
+decision, such as the final approval before a merge.
+
+The command validates the HTTP response headers from `gh api -i` and writes
+the body to stdout with its bytes preserved. Missing or malformed headers,
+ambiguous stale markers, and HTTP responses outside 200 through 299 fail
+with exit 1. An existing nonzero `gh` exit code is preserved. Bodies with
+valid framing remain available on stdout for HTTP errors and stale reads.
+Malformed framing or stale markers produce no stdout.
+
+A response marked `X-Ghgate-Stale: true` exits 3 unless `--allow-stale` is
+given. `--fresh` and `--allow-stale` are mutually exclusive and combining
+them exits 2 before a call starts. Consumers must check the exit code, then
+validate GraphQL errors, repository/head identity, and pagination fields
+before using the snapshot to authorize work.
+
 ## Daemon Management
 
 ```bash
