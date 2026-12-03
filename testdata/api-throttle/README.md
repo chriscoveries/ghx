@@ -16,6 +16,8 @@ that error-transport replay remains unobserved. No rate limit was provoked.
 
 `ghx-commit-a738f77.json` retains the commit and tree SHAs from a successful
 GitHub REST GET of `/repos/chriscoveries/ghx/git/commits/a738f77e031ffd2fc26741d1d6ab86175f227376`
-through ghx on December 3, 2026 UTC. The replay uses the projected body with an
-empty header map to exercise cache lifetime and restart behavior. The retained
+through ghx on December 3, 2026 UTC. The authenticated response reported
+`Cache-Control: private, max-age=60, s-maxage=60`. The replay applies named
+credential and cache-control policy controls to the projected body to exercise
+lifetime and restart behavior. The retained
 projection SHA-256 is `5cdc3f07c7eeb84e522512e11cfaf79482ed0dad2ff38f8ef8ae0cdbfcf704d8`.

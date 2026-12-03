@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,20 +17,31 @@ import (
 const readTTLSeconds int64 = 300
 const restEntryLimit = 128
 
-var gitObjectPath = regexp.MustCompile(`^/repos/[^/]+/[^/]+/git/(blobs|commits|trees)/([0-9a-f]{40})$`)
+var gitObjectPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/git/(blobs|commits|trees)/([0-9a-f]{40})$`)
 
-func immutableGitObject(r *http.Request, body []byte) bool {
-	if r.Method != "GET" || r.URL.RawQuery != "" {
-		return false
+func (g *Gate) publicGitObject(r *http.Request, headers http.Header) string {
+	if r.Method != "GET" || r.URL.Scheme != "https" || r.URL.Host != "api.github.com" ||
+		r.URL.RawQuery != "" || r.URL.User != nil ||
+		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("X-GitHub-OTP")) != 0 ||
+		!directive(headers, "public") || directive(headers, "private") {
+		return ""
 	}
 	match := gitObjectPath.FindStringSubmatch(r.URL.Path)
-	if match == nil {
+	if match == nil || !slices.Contains(g.Policy.PermanentPublicRepositories, match[1]) {
+		return ""
+	}
+	return match[3]
+}
+
+func (g *Gate) immutableGitObject(r *http.Request, headers http.Header, body []byte) bool {
+	expected := g.publicGitObject(r, headers)
+	if expected == "" {
 		return false
 	}
 	var object struct {
 		SHA string `json:"sha"`
 	}
-	return json.Unmarshal(body, &object) == nil && object.SHA == match[2]
+	return json.Unmarshal(body, &object) == nil && object.SHA == expected
 }
 
 // statusRead names the reads the fleet polls to watch CI: run lists/views,
@@ -58,11 +70,13 @@ func (g *Gate) readTTL(r *http.Request) int64 {
 
 // Cache identity describes the representation and credential, not the lane's
 // transport or conditional validator. Authorization remains inside the hash.
+var unkeyedReadHeaders = []string{"User-Agent", "If-None-Match", "If-Modified-Since",
+	"Cache-Control", "Pragma", "Connection", "Proxy-Connection",
+	"Proxy-Authorization", "Content-Length", "X-Request-Id"}
+
 func readKey(r *http.Request, body []byte) string {
 	h := r.Header.Clone()
-	for _, name := range []string{"User-Agent", "If-None-Match", "If-Modified-Since",
-		"Cache-Control", "Pragma", "Connection", "Proxy-Connection",
-		"Proxy-Authorization", "Content-Length", "X-Request-Id"} {
+	for _, name := range unkeyedReadHeaders {
 		h.Del(name)
 	}
 	if r.Method == "GET" {
@@ -72,21 +86,47 @@ func readKey(r *http.Request, body []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(r.URL.String()+"\x00"+string(encoded)+"\x00"+string(body))))
 }
 
+func reusableResponse(r *http.Request, h http.Header) bool {
+	if directive(h, "no-store") || len(h.Values("Set-Cookie")) != 0 {
+		return false
+	}
+	for _, line := range h.Values("Vary") {
+		for _, raw := range strings.Split(line, ",") {
+			name := http.CanonicalHeaderKey(strings.TrimSpace(raw))
+			if name == "*" || name == "Host" || (r.Method == "GET" && name == "Content-Type") ||
+				slices.Contains(unkeyedReadHeaders, name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (g *Gate) discardEntry(path, key string) error {
+	delete(g.validated, key)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func directive(h http.Header, wanted string) bool {
-	for _, item := range strings.Split(strings.ToLower(h.Get("Cache-Control")), ",") {
-		if strings.TrimSpace(strings.SplitN(item, "=", 2)[0]) == wanted {
-			return true
+	for _, line := range h.Values("Cache-Control") {
+		for _, item := range strings.Split(strings.ToLower(line), ",") {
+			if strings.TrimSpace(strings.SplitN(item, "=", 2)[0]) == wanted {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func freshEntry(r *http.Request, e Entry, now, ttl int64, revalidateMutable bool) bool {
+func freshEntry(r *http.Request, e Entry, now, ttl int64, immutable, revalidateMutable bool) bool {
 	if e.At <= 0 || now < e.At || directive(r.Header, "no-cache") || directive(r.Header, "no-store") ||
 		r.Header.Get("Pragma") == "no-cache" || directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
 		return false
 	}
-	if e.Immutable {
+	if immutable {
 		return true
 	}
 	if revalidateMutable {

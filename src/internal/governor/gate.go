@@ -31,6 +31,8 @@ type Policy struct {
 	Callers           map[string]Class
 	Floors            map[string]int
 	RevalidateMutable bool
+	// Operators enroll repos whose already-public Git objects may be retained.
+	PermanentPublicRepositories []string
 }
 type Rate struct {
 	Remaining      int
@@ -326,15 +328,18 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == ""
 	if cacheable {
 		if b, err := os.ReadFile(path); err == nil {
-			json.Unmarshal(b, &e)
+			if json.Unmarshal(b, &e) != nil || !reusableResponse(r, e.Header) {
+				e = Entry{}
+			}
 		}
 	}
+	immutable := e.Immutable && g.publicGitObject(r, e.Header) != ""
 	stale := func(reason string) *http.Response {
 		// An explicit revalidation is a promise that the answer is current. A
 		// stale body carries its marker in a response header a CLI does not
 		// print (gh snapshot prints JSON only), so serving stale here would hand
 		// an authority caller an old approval it cannot detect. Fail instead.
-		if c.Revalidate || (g.Policy.RevalidateMutable && !e.Immutable) {
+		if c.Revalidate || (g.Policy.RevalidateMutable && !immutable) {
 			return nil
 		}
 		if e.At > 0 && now-e.At <= 3600 {
@@ -371,7 +376,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		caller = c.Cwd
 	}
 	shared := coalescible && e.At > 0 && !directive(e.Header, "no-store") && request <= g.validated[key]
-	if reason == "" && cacheable && (shared || freshEntry(r, e, now, g.readTTL(r), g.Policy.RevalidateMutable)) {
+	if reason == "" && cacheable && (shared || freshEntry(r, e, now, g.readTTL(r), immutable, g.Policy.RevalidateMutable)) {
 		outcome := "hit"
 		if shared {
 			outcome = "coalesced"
@@ -524,11 +529,14 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 			}
 			e.Header[name] = values
 		}
-		if err := save(path, e); err != nil {
-			return failure(503, "cache save failed")
-		}
 		g.State.Counts["304"]++
 		g.State.Calls["304:"+caller] = append(g.keep("304:"+caller, now-3600), now)
+		if !reusableResponse(r, e.Header) {
+			if err := g.discardEntry(path, key); err != nil {
+				return failure(503, "cache invalidation failed")
+			}
+			return failure(503, "304 cannot be matched to a reusable representation")
+		}
 		// A revalidation is a call: it leaves the box and spends a GitHub
 		// request even though 304 costs no quota. Keeping the stamp is what
 		// makes hour_calls a call count rather than a quota count.
@@ -545,6 +553,13 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		}
 	}
 	if cacheable && resp.StatusCode == 200 && resp.Header.Get("X-Ghgate-Stale") == "" {
+		if !reusableResponse(r, resp.Header) {
+			if err := g.discardEntry(path, key); err != nil {
+				resp.Body.Close()
+				return failure(503, "cache invalidation failed")
+			}
+			return resp
+		}
 		b, err := readAllDeadline(resp.Body, 8*1024*1024, bodyReadDeadline)
 		if err != nil {
 			resp.Body.Close()
@@ -554,21 +569,19 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 			resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(b))
 			resp.ContentLength = int64(len(b))
-			if !strings.Contains(resp.Header.Get("Cache-Control"), "no-store") && resp.Header.Get("Vary") != "*" {
-				if r.URL.Path != "/graphql" || cacheableQueryBody(b) {
-					entry := Entry{At: now, URL: r.URL.Path, Header: resp.Header.Clone(), Body: b, Immutable: immutableGitObject(r, b)}
-					if err = g.storeEntry(path, entry); err != nil {
-						return failure(503, "cache save failed")
+			if r.URL.Path != "/graphql" || cacheableQueryBody(b) {
+				entry := Entry{At: now, URL: r.URL.Path, Header: resp.Header.Clone(), Body: b, Immutable: g.immutableGitObject(r, resp.Header, b)}
+				if err = g.storeEntry(path, entry); err != nil {
+					return failure(503, "cache save failed")
+				}
+				if coalescible {
+					if len(g.validated) >= restEntryLimit {
+						clear(g.validated)
 					}
-					if coalescible {
-						if len(g.validated) >= restEntryLimit {
-							clear(g.validated)
-						}
-						if g.validated == nil {
-							g.validated = make(map[string]uint64)
-						}
-						g.validated[key] = validatedThrough
+					if g.validated == nil {
+						g.validated = make(map[string]uint64)
 					}
+					g.validated[key] = validatedThrough
 				}
 			}
 		} else {
