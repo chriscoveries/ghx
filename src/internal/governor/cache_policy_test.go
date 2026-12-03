@@ -1,0 +1,108 @@
+package governor
+
+import (
+	"bytes"
+	"net/http"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestRecordedGitObjectHasNoTTL(t *testing.T) {
+	const commit = "/repos/chriscoveries/ghx/git/commits/a738f77e031ffd2fc26741d1d6ab86175f227376"
+	body, err := os.ReadFile("../../../testdata/api-throttle/ghx-commit-a738f77.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := setup(t)
+	g.Policy.RevalidateMutable = true
+	calls := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		if r.URL.Path != commit {
+			t.Fatal("unexpected object path")
+		}
+		return response(http.StatusOK, body, make(http.Header)), nil
+	})
+	first := g.RoundTrip(req("GET", commit), caller)
+	if !bytes.Equal(content(t, first), body) || calls != 1 {
+		t.Fatal("initial object read failed")
+	}
+
+	restarted, err := New(g.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	future := g.Now().Add(30 * 24 * time.Hour)
+	restarted.Now = func() time.Time { return future }
+	restarted.Policy.RevalidateMutable = true
+	restarted.Transport = g.Transport
+	second := restarted.RoundTrip(req("GET", commit), caller)
+	if !bytes.Equal(content(t, second), body) || calls != 1 || second.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("content-addressed object did not survive the TTL and restart")
+	}
+
+	explicit := caller
+	explicit.Revalidate = true
+	content(t, restarted.RoundTrip(req("GET", commit), explicit))
+	if calls != 2 {
+		t.Fatal("explicit revalidation did not reach upstream")
+	}
+}
+
+func TestOverlappingRecordedReadsShareOneValidation(t *testing.T) {
+	const issue = "/repos/chriscoveries/cifast/issues/140"
+	g := setup(t)
+	g.Policy.RevalidateMutable = true
+	waiter := make(chan *http.Response, 1)
+	owner := Caller{Lane: "lab-sol-b", Class: "owner"}
+	follower := Caller{Lane: "lab-devin-rt", Class: "owner", Revalidate: true}
+	calls := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		switch calls {
+		case 1:
+			go func() { waiter <- g.RoundTrip(req("GET", issue), follower) }()
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.After(5 * time.Second)
+			for g.requests.Load() < 2 {
+				select {
+				case <-ticker.C:
+				case <-deadline:
+					t.Fatal("follower did not start while the first read was in flight")
+				}
+			}
+			return capturedHTTP(t, "issue140.http"), nil
+		case 2:
+			if r.Header.Get("If-None-Match") == "" {
+				t.Fatal("mutable read did not revalidate with the retained ETag")
+			}
+			return capturedHTTP(t, "issue140-conditional.http"), nil
+		default:
+			t.Fatal("unexpected extra upstream read")
+			return nil, nil
+		}
+	})
+	first := content(t, g.RoundTrip(req("GET", issue), owner))
+	select {
+	case second := <-waiter:
+		if !bytes.Equal(content(t, second), first) || second.Header.Get("X-Ghgate-Cache") != "coalesced" {
+			t.Fatal("overlapping validation did not share the fresh response")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("coalesced read did not return")
+	}
+	if calls != 1 {
+		t.Fatalf("want one wire request for overlapping reads, got %d", calls)
+	}
+	if next := content(t, g.RoundTrip(req("GET", issue), follower)); !bytes.Equal(next, first) || calls != 2 {
+		t.Fatal("later mutable read did not revalidate")
+	}
+	rates := g.CallerHitRates()
+	if g.CoalescedCalls()[follower.Lane] != 1 || g.RevalidatedCalls()[follower.Lane] != 1 ||
+		g.HourCalls()[owner.Lane] != 1 || g.HourCalls()[follower.Lane] != 1 ||
+		rates[owner.Lane] != 0 || rates[follower.Lane] != 0.5 {
+		t.Fatal("coalesced and conditional requests were not attributed to their callers")
+	}
+}

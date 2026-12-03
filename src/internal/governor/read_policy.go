@@ -7,12 +7,30 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const readTTLSeconds int64 = 300
+const restEntryLimit = 128
+
+var gitObjectPath = regexp.MustCompile(`^/repos/[^/]+/[^/]+/git/(blobs|commits|trees)/([0-9a-f]{40})$`)
+
+func immutableGitObject(r *http.Request, body []byte) bool {
+	if r.Method != "GET" || r.URL.RawQuery != "" {
+		return false
+	}
+	match := gitObjectPath.FindStringSubmatch(r.URL.Path)
+	if match == nil {
+		return false
+	}
+	var object struct {
+		SHA string `json:"sha"`
+	}
+	return json.Unmarshal(body, &object) == nil && object.SHA == match[2]
+}
 
 // statusRead names the reads the fleet polls to watch CI: run lists/views,
 // check runs and suites, commit statuses, and GraphQL queries (gh's status
@@ -63,9 +81,15 @@ func directive(h http.Header, wanted string) bool {
 	return false
 }
 
-func freshEntry(r *http.Request, e Entry, now, ttl int64) bool {
+func freshEntry(r *http.Request, e Entry, now, ttl int64, revalidateMutable bool) bool {
 	if e.At <= 0 || now < e.At || directive(r.Header, "no-cache") || directive(r.Header, "no-store") ||
 		r.Header.Get("Pragma") == "no-cache" || directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
+		return false
+	}
+	if e.Immutable {
+		return true
+	}
+	if revalidateMutable {
 		return false
 	}
 	if ttl <= 0 {
@@ -150,7 +174,7 @@ func (g *Gate) storeEntry(path string, entry Entry) error {
 	sort.Slice(items, func(i, j int) bool { return items[i].at < items[j].at })
 	count := len(items)
 	for _, item := range items {
-		if count <= 128 && total <= 64*1024*1024 {
+		if count <= restEntryLimit && total <= 64*1024*1024 {
 			break
 		}
 		if item.path == path {
@@ -159,6 +183,7 @@ func (g *Gate) storeEntry(path string, entry Entry) error {
 		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		delete(g.validated, strings.TrimSuffix(filepath.Base(item.path), ".json"))
 		total -= item.size
 		count--
 	}

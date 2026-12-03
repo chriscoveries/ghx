@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,12 +24,13 @@ type Policy struct {
 	// Floor is the only refusal for reads: stop when GitHub reports fewer than
 	// this many calls remaining on the identity. There is no box or caller cap;
 	// Classes/Callers only choose the credential and attribute the call.
-	Floor     int
-	StatusTTL int64
-	Classes   map[string]Class
-	Tokens    map[string]string
-	Callers   map[string]Class
-	Floors    map[string]int
+	Floor             int
+	StatusTTL         int64
+	Classes           map[string]Class
+	Tokens            map[string]string
+	Callers           map[string]Class
+	Floors            map[string]int
+	RevalidateMutable bool
 }
 type Rate struct {
 	Remaining      int
@@ -48,7 +50,8 @@ type Entry struct {
 	// URL is the path the entry was stored for (no query). Entries written
 	// before this field existed have it empty and are purged on any write,
 	// which is the conservative reading of an unknown scope.
-	URL string `json:"url,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Immutable bool   `json:"immutable,omitempty"`
 }
 type Caller struct {
 	Lane, Cwd, Class string
@@ -62,6 +65,8 @@ type Gate struct {
 	Transport  http.RoundTripper
 	Now        func() time.Time
 	mu         sync.Mutex
+	requests   atomic.Uint64
+	validated  map[string]uint64
 	Invalidate func()
 }
 
@@ -149,7 +154,8 @@ func failure(code int, msg string) *http.Response {
 // upstream call. Every upstream attempt counts, including 304 revalidations,
 // because both spend GitHub calls.
 func (g *Gate) HitRate() float64 {
-	hit, upstream := g.State.Counts["hit"], g.State.Counts["upstream"]
+	hit := g.State.Counts["hit"] + g.State.Counts["coalesced"]
+	upstream := g.State.Counts["upstream"]
 	if total := hit + upstream; total > 0 {
 		return float64(hit) / float64(total)
 	}
@@ -185,13 +191,33 @@ func (g *Gate) prefixCalls(prefix string) map[string]int64 {
 func (g *Gate) HitCalls() map[string]int64         { return g.prefixCalls("hit:") }
 func (g *Gate) RefusedCalls() map[string]int64     { return g.prefixCalls("refused:") }
 func (g *Gate) RevalidatedCalls() map[string]int64 { return g.prefixCalls("304:") }
+func (g *Gate) CoalescedCalls() map[string]int64   { return g.prefixCalls("coalesced:") }
+
+// CallerHitRates reports last-hour reads that avoided an upstream request.
+// A 304 used an upstream request, so it remains in the denominator only.
+func (g *Gate) CallerHitRates() map[string]float64 {
+	readUpstream := g.prefixCalls("read-upstream:")
+	cacheHits := g.HitCalls()
+	for caller, hits := range g.CoalescedCalls() {
+		cacheHits[caller] += hits
+	}
+	rates := make(map[string]float64, len(readUpstream)+len(cacheHits))
+	for caller := range readUpstream {
+		rates[caller] = 0
+	}
+	for caller, hits := range cacheHits {
+		rates[caller] = float64(hits) / float64(hits+readUpstream[caller])
+	}
+	return rates
+}
 
 func (g *Gate) HourCalls() map[string]int64 {
 	out := map[string]int64{}
 	after := g.Now().Unix() - 3600
 	for key, calls := range g.State.Calls {
 		if key == "box" || strings.HasPrefix(key, "read:") || strings.HasPrefix(key, "hit:") ||
-			strings.HasPrefix(key, "refused:") || strings.HasPrefix(key, "304:") || strings.HasPrefix(key, "chain:") {
+			strings.HasPrefix(key, "refused:") || strings.HasPrefix(key, "304:") || strings.HasPrefix(key, "chain:") ||
+			strings.HasPrefix(key, "coalesced:") || strings.HasPrefix(key, "read-upstream:") {
 			continue
 		}
 		var count int64
@@ -230,6 +256,7 @@ func operation(b []byte) ast.Operation {
 func ReadQuery(b []byte) bool { return operation(b) == ast.Query }
 func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	// One queue is deliberate: primary/secondary budgets are shared; no retries/polling.
+	request := g.requests.Add(1)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	defer func() {
@@ -295,6 +322,8 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	path := filepath.Join(g.Dir, "rest", key+".json")
 	var e Entry
 	cacheable := (r.Method == "GET" || (r.URL.Path == "/graphql" && kind == ast.Query)) && r.Header.Get("Range") == "" && !directive(r.Header, "no-store")
+	coalescible := cacheable && r.Method == "GET" && r.URL.Path != "/rate_limit" &&
+		r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == ""
 	if cacheable {
 		if b, err := os.ReadFile(path); err == nil {
 			json.Unmarshal(b, &e)
@@ -305,7 +334,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		// stale body carries its marker in a response header a CLI does not
 		// print (gh snapshot prints JSON only), so serving stale here would hand
 		// an authority caller an old approval it cannot detect. Fail instead.
-		if c.Revalidate {
+		if c.Revalidate || (g.Policy.RevalidateMutable && !e.Immutable) {
 			return nil
 		}
 		if e.At > 0 && now-e.At <= 3600 {
@@ -341,16 +370,20 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	if caller == "" {
 		caller = c.Cwd
 	}
-	if reason == "" && cacheable && freshEntry(r, e, now, g.readTTL(r)) {
-		g.State.Counts["hit"]++
-		// A hit costs the box nothing, but it is still this caller being served:
-		// without this stamp the report cannot tell a lane that reads once from
-		// a lane that reads a hundred times and is answered by the cache.
-		g.State.Calls["hit:"+caller] = append(g.keep("hit:"+caller, now-3600), now)
+	shared := coalescible && e.At > 0 && !directive(e.Header, "no-store") && request <= g.validated[key]
+	if reason == "" && cacheable && (shared || freshEntry(r, e, now, g.readTTL(r), g.Policy.RevalidateMutable)) {
+		outcome := "hit"
+		if shared {
+			outcome = "coalesced"
+		}
+		g.State.Counts[outcome]++
+		// Count the caller even when this request used no upstream budget.
+		stamp := outcome + ":" + caller
+		g.State.Calls[stamp] = append(g.keep(stamp, now-3600), now)
 		_ = os.Chtimes(path, g.Now(), g.Now())
 		h := e.Header.Clone()
 		h.Set("Age", strconv.FormatInt(now-e.At, 10))
-		h.Set("X-Ghgate-Cache", "hit")
+		h.Set("X-Ghgate-Cache", outcome)
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(bytes.NewReader(e.Body)), ContentLength: int64(len(e.Body))}
 	}
 	kept := g.keep(caller, now-3600)
@@ -389,6 +422,10 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	}
 	if !freeMeasurement {
 		g.State.Calls[caller] = append(kept, now)
+		if read {
+			stamp := "read-upstream:" + caller
+			g.State.Calls[stamp] = append(g.keep(stamp, now-3600), now)
+		}
 	}
 	for k, v := range g.State.Calls {
 		if strings.HasPrefix(k, "read:") && len(v) > 0 && v[len(v)-1] <= now-60 {
@@ -412,6 +449,9 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		}
 		return failure(503, "upstream unavailable")
 	}
+	// A later request number means it arrived after GitHub sent the headers.
+	// Only overlapping callers may share this observation.
+	validatedThrough := g.requests.Load()
 	freshUpstream := true
 	// /rate_limit can disagree with real request headers; it never clears a block/floor.
 	// D3: rate introspection is exempt from the cooldown block itself.
@@ -516,8 +556,18 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 			resp.ContentLength = int64(len(b))
 			if !strings.Contains(resp.Header.Get("Cache-Control"), "no-store") && resp.Header.Get("Vary") != "*" {
 				if r.URL.Path != "/graphql" || cacheableQueryBody(b) {
-					if err = g.storeEntry(path, Entry{At: now, URL: r.URL.Path, Header: resp.Header.Clone(), Body: b}); err != nil {
+					entry := Entry{At: now, URL: r.URL.Path, Header: resp.Header.Clone(), Body: b, Immutable: immutableGitObject(r, b)}
+					if err = g.storeEntry(path, entry); err != nil {
 						return failure(503, "cache save failed")
+					}
+					if coalescible {
+						if len(g.validated) >= restEntryLimit {
+							clear(g.validated)
+						}
+						if g.validated == nil {
+							g.validated = make(map[string]uint64)
+						}
+						g.validated[key] = validatedThrough
 					}
 				}
 			}
@@ -558,6 +608,7 @@ func (g *Gate) clearREST(scope string) {
 	for _, p := range files {
 		if scope == "" {
 			os.Remove(p)
+			delete(g.validated, strings.TrimSuffix(filepath.Base(p), ".json"))
 			continue
 		}
 		b, err := os.ReadFile(p)
@@ -567,6 +618,7 @@ func (g *Gate) clearREST(scope string) {
 		var e Entry
 		if json.Unmarshal(b, &e) != nil || e.URL == "" || strings.HasPrefix(e.URL, scope) {
 			os.Remove(p)
+			delete(g.validated, strings.TrimSuffix(filepath.Base(p), ".json"))
 		}
 	}
 }
