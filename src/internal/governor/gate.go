@@ -284,8 +284,8 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	r = r.Clone(r.Context())
 	r.RequestURI = ""
 	r.Header = r.Header.Clone()
-	if c.Revalidate {
-		r.Header.Set("Cache-Control", "no-cache")
+	if c.Revalidate && !directive(r.Header, "no-cache") {
+		r.Header.Add("Cache-Control", "no-cache")
 	}
 	if name := g.Policy.Tokens[cls.Identity]; name != "" {
 		token := os.Getenv(name)
@@ -324,7 +324,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	path := filepath.Join(g.Dir, "rest", key+".json")
 	var e Entry
 	cacheable := (r.Method == "GET" || (r.URL.Path == "/graphql" && kind == ast.Query)) && r.Header.Get("Range") == "" && !directive(r.Header, "no-store")
-	coalescible := cacheable && r.Method == "GET" && r.URL.Path != "/rate_limit" &&
+	coalescible := cacheable && !requiresRevalidation(r) && r.Method == "GET" && r.URL.Path != "/rate_limit" &&
 		r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == ""
 	if cacheable {
 		if b, err := os.ReadFile(path); err == nil {
@@ -339,7 +339,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		// stale body carries its marker in a response header a CLI does not
 		// print (gh snapshot prints JSON only), so serving stale here would hand
 		// an authority caller an old approval it cannot detect. Fail instead.
-		if c.Revalidate || (g.Policy.RevalidateMutable && !immutable) {
+		if requiresRevalidation(r) || (g.Policy.RevalidateMutable && !immutable) {
 			return nil
 		}
 		if e.At > 0 && now-e.At <= 3600 {

@@ -105,12 +105,33 @@ func TestGitObjectWithoutPublicCustodyUsesBoundedRevalidation(t *testing.T) {
 }
 
 func TestOverlappingRecordedReadsShareOneValidation(t *testing.T) {
+	runOverlappingRecordedReads(t, "", false)
+}
+
+func TestOverlappingFreshReadRevalidatesIndependently(t *testing.T) {
+	for _, header := range []string{"", "Cache-Control", "Pragma"} {
+		name := header
+		if name == "" {
+			name = "caller-revalidate"
+		}
+		t.Run(name, func(t *testing.T) {
+			runOverlappingRecordedReads(t, header, true)
+		})
+	}
+}
+
+func runOverlappingRecordedReads(t *testing.T, header string, fresh bool) {
+	t.Helper()
 	const issue = "/repos/chriscoveries/cifast/issues/140"
 	g := setup(t)
 	g.Policy.RevalidateMutable = true
 	waiter := make(chan *http.Response, 1)
 	owner := Caller{Lane: "lab-sol-b", Class: "owner"}
-	follower := Caller{Lane: "lab-devin-rt", Class: "owner", Revalidate: true}
+	follower := Caller{Lane: "lab-devin-rt", Class: "owner", Revalidate: fresh && header == ""}
+	followerRequest := req("GET", issue)
+	if header != "" {
+		followerRequest.Header.Set(header, "no-cache")
+	}
 	calls := 0
 	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		calls++
@@ -121,7 +142,7 @@ func TestOverlappingRecordedReadsShareOneValidation(t *testing.T) {
 			if r.Header.Get("If-None-Match") == "" {
 				t.Fatal("overlapping validation leader missed the retained ETag")
 			}
-			go func() { waiter <- g.RoundTrip(req("GET", issue), follower) }()
+			go func() { waiter <- g.RoundTrip(followerRequest, follower) }()
 			ticker := time.NewTicker(time.Millisecond)
 			defer ticker.Stop()
 			deadline := time.After(5 * time.Second)
@@ -133,7 +154,7 @@ func TestOverlappingRecordedReadsShareOneValidation(t *testing.T) {
 				}
 			}
 			return capturedHTTP(t, "issue140-conditional.http"), nil
-		case 3:
+		case 3, 4:
 			if r.Header.Get("If-None-Match") == "" {
 				t.Fatal("mutable read did not revalidate with the retained ETag")
 			}
@@ -150,22 +171,26 @@ func TestOverlappingRecordedReadsShareOneValidation(t *testing.T) {
 	}
 	select {
 	case second := <-waiter:
-		if !bytes.Equal(content(t, second), first) || second.Header.Get("X-Ghgate-Cache") != "coalesced" {
-			t.Fatal("overlapping validation did not share the fresh response")
+		if !bytes.Equal(content(t, second), first) || (second.Header.Get("X-Ghgate-Cache") == "coalesced") != !fresh {
+			t.Fatal("unexpected response to the overlapping read")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("coalesced read did not return")
 	}
-	if calls != 2 {
-		t.Fatalf("want one seed and one shared validation, got %d requests", calls)
+	coalesced, upstream := int64(1), int64(1)
+	if fresh {
+		coalesced, upstream = 0, 2
 	}
-	if next := content(t, g.RoundTrip(req("GET", issue), follower)); !bytes.Equal(next, first) || calls != 3 {
+	if calls != 1+int(upstream) {
+		t.Fatalf("unexpected upstream count after overlap: %d", calls)
+	}
+	if next := content(t, g.RoundTrip(req("GET", issue), follower)); !bytes.Equal(next, first) || calls != 2+int(upstream) {
 		t.Fatal("later mutable read did not revalidate")
 	}
 	rates := g.CallerHitRates()
-	if g.CoalescedCalls()[follower.Lane] != 1 || g.RevalidatedCalls()[follower.Lane] != 1 ||
-		g.RevalidatedCalls()[owner.Lane] != 1 || g.HourCalls()[owner.Lane] != 2 || g.HourCalls()[follower.Lane] != 1 ||
-		rates[owner.Lane] != 0 || rates[follower.Lane] != 0.5 {
+	if g.CoalescedCalls()[follower.Lane] != coalesced || g.RevalidatedCalls()[follower.Lane] != upstream ||
+		g.RevalidatedCalls()[owner.Lane] != 1 || g.HourCalls()[owner.Lane] != 2 || g.HourCalls()[follower.Lane] != upstream ||
+		rates[owner.Lane] != 0 || rates[follower.Lane] != float64(coalesced)/2 {
 		t.Fatal("coalesced and conditional requests were not attributed to their callers")
 	}
 }

@@ -121,9 +121,13 @@ func directive(h http.Header, wanted string) bool {
 	return false
 }
 
+func requiresRevalidation(r *http.Request) bool {
+	return directive(r.Header, "no-cache") || strings.EqualFold(r.Header.Get("Pragma"), "no-cache")
+}
+
 func freshEntry(r *http.Request, e Entry, now, ttl int64, immutable, revalidateMutable bool) bool {
-	if e.At <= 0 || now < e.At || directive(r.Header, "no-cache") || directive(r.Header, "no-store") ||
-		r.Header.Get("Pragma") == "no-cache" || directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
+	if e.At <= 0 || now < e.At || requiresRevalidation(r) || directive(r.Header, "no-store") ||
+		directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
 		return false
 	}
 	if immutable {
