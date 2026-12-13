@@ -45,7 +45,7 @@ Then follow it with `gh run watch`.
 2. **ci**: runs [`ci.yml`](.github/workflows/ci.yml) through `workflow_call` on the pinned SHA:
    - the Ubuntu/Windows test matrix with `-race`;
    - `go vet` and `gofmt`;
-   - the Ubuntu/macOS/Windows × Go `stable`/`oldstable` matrix.
+   - the Ubuntu/macOS/Windows matrix on stable Go and golangci-lint.
 3. **release**: runs only if `ci` succeeds.
    - Cross-compiles darwin/linux/windows × amd64/arm64 archives with the version stamped in through `-ldflags "-X main.version=…"`.
    - Computes `checksums.txt`.

@@ -16,3 +16,9 @@ bin/
 # Release archives
 dist/
 .lanes/
+
+# Local daemon build
+/ghxd
+
+# Generated Windows resources
+*.syso
