@@ -19,25 +19,36 @@ import (
 func TestHandlerAggregateMissReasonsWithoutArgumentLogging(t *testing.T) {
 	server := newHTTPTestServer(false)
 	h := server.handler
+	h.cfg.ResourceViews = false // Exercise the normalized exact-key lookup.
+	body := captured(t, "pr21")
 	h.execute = func(context.Context, string, []string, string, authenv.Environment) *executor.Result {
-		return &executor.Result{Stdout: []byte(`{"number":7}`)}
+		return &executor.Result{Stdout: body}
 	}
-	req := &protocol.Request{Type: protocol.TypeExec, Args: []string{"pr", "view", "7", "--repo", "o/private-repo", "--json", "number"}}
+	req := &protocol.Request{Type: protocol.TypeExec, Args: []string{"pr", "view", "21", "--repo", "o/private-repo", "--json", "number"}}
+	req.Context.RepoBound = true
+	req.Context.TokenHash = "fixture-identity"
 	req.Context.Host = "github.com"
 	req.Context.Repo = "o/private-repo"
-	h.Handle(req) // absent
-	h.Handle(req) // hit
-	req.NoCache = true
-	h.Handle(req) // deliberate bypass, even with a cached value
-	req.NoCache = false
+	if first := h.Handle(req); first.Cached || first.ExitCode != 0 || h.cache.Size() != 1 {
+		t.Fatal("expected one successful fill")
+	}
+	if !h.Handle(req).Cached {
+		t.Fatal("expected a direct hit")
+	}
 	key := h.cache.Keys()[0]
-	expired := *h.cache.Get(key)
+	retained := h.cache.Peek(key)
+	req.NoCache = true
+	if fresh := h.Handle(req); fresh.Cached || fresh.ExitCode != 0 || h.cache.Peek(key) != retained {
+		t.Fatal("bypass must leave the retained entry intact")
+	}
+	req.NoCache = false
+	expired := *retained
 	expired.CachedAt = time.Now().Add(-time.Minute)
 	expired.TTL = time.Second
 	h.cache.Set(&expired)
 	h.Handle(req) // expired
 	mutation := *req
-	mutation.Args = []string{"pr", "close", "7", "--repo", "o/private-repo"}
+	mutation.Args = []string{"pr", "close", "21", "--repo", "o/private-repo"}
 	h.Handle(&mutation) // fake executor only; mutation invalidates the prior read
 	h.Handle(req)       // absent, not asserted to be cold
 	snap := h.stats.Snapshot(h.cache.Size(), 100)
