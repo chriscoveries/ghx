@@ -22,4 +22,24 @@ fi
 
 # Fallback: run gh directly (ghx is a drop-in replacement)
 echo "ghxd plugin: could not install ghx, falling back to gh" >&2
-exec gh "$@"
+PLUGIN_GH="$SCRIPT_DIR/gh"
+rest="${PATH:-}"
+while [ -n "$rest" ]; do
+  dir="${rest%%:*}"
+  if [ "$dir" = "$rest" ]; then
+    rest=""
+  else
+    rest="${rest#*:}"
+  fi
+  [ -n "$dir" ] || continue
+  candidate="$dir/gh"
+  if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+    resolved="$(cd "$(dirname "$candidate")" && pwd)/gh"
+    if [ "$resolved" != "$PLUGIN_GH" ] && ! grep -q "ghx-shim" "$candidate" 2>/dev/null; then
+      exec "$candidate" "$@"
+    fi
+  fi
+done
+
+echo "ghxd plugin: no system gh binary found" >&2
+exit 1
