@@ -81,7 +81,8 @@ func redactField(kv string) string {
 	if !ok {
 		return redactTokens(kv)
 	}
-	if sensitiveKey.MatchString(k) || strings.HasPrefix(v, "@") {
+	// An empty key names nothing we can judge, so its value is not shown.
+	if k == "" || sensitiveKey.MatchString(k) || strings.HasPrefix(v, "@") {
 		return k + "=" + redacted
 	}
 	return k + "=" + redactTokens(v)
