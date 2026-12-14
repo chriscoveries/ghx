@@ -38,6 +38,9 @@ func TestRedactArgs(t *testing.T) {
 			[]string{"api", "user?access_token=" + tok, "github_pat_11ABCDEFG0123456789_abcdef", "Bearer abc.def"},
 			[]string{"api", "user?access_token=[REDACTED]", "[REDACTED]", "Bearer [REDACTED]"}},
 		{"trailing value flag", []string{"api", "-H"}, []string{"api", "-H"}},
+		{"short flag equals fields and values",
+			[]string{"api", "-f=client_secret=s3", "-F=api_key=k", "-F=body=@notes.md", "-f=q=repo:o/r is:open", "-f=q=Bearer secret123", "-f=", "-b=private text", "-H=Authorization: token " + tok, "-H=garbage"},
+			[]string{"api", "-f=client_secret=[REDACTED]", "-F=api_key=[REDACTED]", "-F=body=[REDACTED]", "-f=q=repo:o/r is:open", "-f=q=Bearer [REDACTED]", "-f=", "-b=[REDACTED]", "-H=Authorization: [REDACTED]", "-H=[REDACTED]"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
