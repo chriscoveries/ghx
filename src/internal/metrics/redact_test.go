@@ -66,3 +66,26 @@ func TestRecordDetailedKeepsArgs(t *testing.T) {
 		t.Fatalf("log = %+v", log)
 	}
 }
+
+func TestRedactFieldEmptyKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"=token=x":  "=[REDACTED]",
+		"==value":   "=[REDACTED]",
+		"=":         "=[REDACTED]",
+		"name=okay": "name=okay",
+	} {
+		if got := redactField(in); got != want {
+			t.Errorf("redactField(%q) = %q, want %q", in, got, want)
+		}
+	}
+	got := RedactArgs([]string{"api", "-f", "=token=x"})
+	if want := []string{"api", "-f", "=[REDACTED]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("separate value: got %q, want %q", got, want)
+	}
+	for _, arg := range []string{"-f==token=x", "-F==body=@notes.md", "--raw-field==token=x"} {
+		got := RedactArgs([]string{"api", arg})
+		if strings.Contains(got[1], "token=x") || strings.Contains(got[1], "notes.md") || !strings.HasSuffix(got[1], "[REDACTED]") {
+			t.Errorf("RedactArgs(%q) = %q, value not redacted", arg, got[1])
+		}
+	}
+}
