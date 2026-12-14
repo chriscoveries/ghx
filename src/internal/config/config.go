@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,11 +68,13 @@ func Load() (*Config, error) {
 	}
 
 	// Apply env var overrides
-	if v := os.Getenv("GHX_TTL"); v != "" {
-		if d, err := time.ParseDuration(v + "s"); err == nil {
+	if v := strings.TrimSpace(os.Getenv("GHX_TTL")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
 			cfg.TTL = d
-		} else if d, err := time.ParseDuration(v); err == nil {
-			cfg.TTL = d
+		} else if _, err := strconv.ParseFloat(v, 64); err == nil {
+			if d, err := time.ParseDuration(v + "s"); err == nil {
+				cfg.TTL = d
+			}
 		}
 	}
 	if v := os.Getenv("GHX_SOCKET"); v != "" {
