@@ -19,6 +19,7 @@ import (
 	execctx "github.com/brunoborges/ghx/src/internal/context"
 	"github.com/brunoborges/ghx/src/internal/ghcli"
 	"github.com/brunoborges/ghx/src/internal/protocol"
+	"github.com/brunoborges/ghx/src/internal/resource"
 )
 
 var version = "dev"
@@ -74,8 +75,9 @@ func main() {
 		return
 	}
 
-	// Resolve execution context
-	ctx := execctx.Resolve(cfg.GHPath)
+	// Resolve execution context. A repository the command names itself binds
+	// the cache identity; the checkout's origin alone never does.
+	ctx := resource.BindExplicitRepo(execctx.Resolve(cfg.GHPath), ghArgs)
 	// Connect to daemon, auto-starting if needed
 	cl := client.New(cfg.SocketPath)
 	if ready, err := ensureDaemon(cfg, cl); !ready {
