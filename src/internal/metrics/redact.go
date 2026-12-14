@@ -40,7 +40,8 @@ func RedactArgs(args []string) []string {
 		var attached bool
 		switch {
 		case len(a) > 2 && a[0] == '-' && a[1] != '-' && (valueFlags[a[:2]] || fieldFlags[a[:2]]):
-			name, value, attached = a[:2], a[2:], true // e.g. -HAuthorization:x
+			name, value, attached = a[:2], a[2:], true // e.g. -HAuthorization:x or -f=token=x
+			value = strings.TrimPrefix(value, "=")
 		case strings.HasPrefix(a, "--"):
 			name, value, attached = strings.Cut(a, "=")
 		default:
@@ -80,7 +81,8 @@ func redactField(kv string) string {
 	if !ok {
 		return redactTokens(kv)
 	}
-	if sensitiveKey.MatchString(k) || strings.HasPrefix(v, "@") {
+	// An empty key names nothing we can judge, so its value is not shown.
+	if k == "" || sensitiveKey.MatchString(k) || strings.HasPrefix(v, "@") {
 		return k + "=" + redacted
 	}
 	return k + "=" + redactTokens(v)

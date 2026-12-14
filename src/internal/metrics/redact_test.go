@@ -38,6 +38,12 @@ func TestRedactArgs(t *testing.T) {
 			[]string{"api", "user?access_token=" + tok, "github_pat_11ABCDEFG0123456789_abcdef", "Bearer abc.def"},
 			[]string{"api", "user?access_token=[REDACTED]", "[REDACTED]", "Bearer [REDACTED]"}},
 		{"trailing value flag", []string{"api", "-H"}, []string{"api", "-H"}},
+		{"short flags with equals",
+			[]string{"api", "-f=client_secret=s3", "-F=body=@notes.md", "-f=q=repo:o/r", "-H=Authorization: secret", "-H=garbage", "-b=private text"},
+			[]string{"api", "-f=client_secret=[REDACTED]", "-F=body=[REDACTED]", "-f=q=repo:o/r", "-H=Authorization: [REDACTED]", "-H=[REDACTED]", "-b=[REDACTED]"}},
+		{"short flag equals fields and values",
+			[]string{"api", "-f=client_secret=s3", "-F=api_key=k", "-F=body=@notes.md", "-f=q=repo:o/r is:open", "-f=q=Bearer secret123", "-f=", "-b=private text", "-H=Authorization: token " + tok, "-H=garbage"},
+			[]string{"api", "-f=client_secret=[REDACTED]", "-F=api_key=[REDACTED]", "-F=body=[REDACTED]", "-f=q=repo:o/r is:open", "-f=q=Bearer [REDACTED]", "-f=", "-b=[REDACTED]", "-H=Authorization: [REDACTED]", "-H=[REDACTED]"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -64,5 +70,28 @@ func TestRecordDetailedKeepsArgs(t *testing.T) {
 	log := s.Log(0)
 	if len(log) != 2 || log[0].Args != nil || strings.Join(log[1].Args, " ") != "pr view 1" || len(log[1].Fetch) != 5 {
 		t.Fatalf("log = %+v", log)
+	}
+}
+
+func TestRedactFieldEmptyKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"=token=x":  "=[REDACTED]",
+		"==value":   "=[REDACTED]",
+		"=":         "=[REDACTED]",
+		"name=okay": "name=okay",
+	} {
+		if got := redactField(in); got != want {
+			t.Errorf("redactField(%q) = %q, want %q", in, got, want)
+		}
+	}
+	got := RedactArgs([]string{"api", "-f", "=token=x"})
+	if want := []string{"api", "-f", "=[REDACTED]"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("separate value: got %q, want %q", got, want)
+	}
+	for _, arg := range []string{"-f==token=x", "-F==body=@notes.md", "--raw-field==token=x"} {
+		got := RedactArgs([]string{"api", arg})
+		if strings.Contains(got[1], "token=x") || strings.Contains(got[1], "notes.md") || !strings.HasSuffix(got[1], "[REDACTED]") {
+			t.Errorf("RedactArgs(%q) = %q, value not redacted", arg, got[1])
+		}
 	}
 }
