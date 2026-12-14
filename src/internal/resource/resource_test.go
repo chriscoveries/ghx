@@ -102,6 +102,12 @@ func TestAPIMethodParsing(t *testing.T) {
 		{[]string{"api", "-iXPOST", "repos/owner/repo"}, "POST", false},
 		{[]string{"api", "-XGET", "--", "repos/owner/repo"}, "GET", false},
 		{[]string{"api", "--", "--method=POST"}, "GET", false},
+		{[]string{"api", "repos/o/r", "-HAccept: application/vnd.github+json"}, "GET", true},
+		{[]string{"api", "repos/o/r", "-HIf-None-Match: tag"}, "GET", false},
+		{[]string{"api", "repos/o/r", "-HAccept: text/plain; charset=utf-8"}, "GET", true},
+		{[]string{"api", "repos/o/r", "-q.name"}, "GET", false},
+		{[]string{"api", "graphql?x=1"}, "GRAPHQL", false},
+		{[]string{"api", "/GRAPHQL?x=1"}, "GRAPHQL", false},
 	}
 	for _, c := range cases {
 		a := ParseAPI(c.args)

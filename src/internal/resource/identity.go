@@ -192,6 +192,13 @@ func ParseAPI(args []string) APIShape {
 					body = true
 				}
 			}
+		case strings.HasPrefix(args[i], "-H") && len(args[i]) > 2:
+			name, _, _ := strings.Cut(args[i][2:], ":")
+			if strings.EqualFold(strings.TrimSpace(name), "If-None-Match") || strings.EqualFold(strings.TrimSpace(name), "If-Modified-Since") {
+				a.Conditional = false
+			}
+		case (strings.HasPrefix(args[i], "-q") || strings.HasPrefix(args[i], "-t") || strings.HasPrefix(args[i], "-p")) && len(args[i]) > 2:
+			a.Conditional = false
 		case strings.HasPrefix(flag, "-f") || strings.HasPrefix(flag, "-F"):
 			body = true
 			a.Conditional = false
@@ -208,7 +215,8 @@ func ParseAPI(args []string) APIShape {
 	if a.Endpoint == "" {
 		a.Valid = false
 	}
-	if a.Endpoint == "graphql" || a.Endpoint == "/graphql" {
+	endpointPath, _, _ := strings.Cut(strings.TrimPrefix(a.Endpoint, "/"), "?")
+	if strings.EqualFold(endpointPath, "graphql") {
 		a.Conditional = false
 		a.Method = "GRAPHQL"
 	}
