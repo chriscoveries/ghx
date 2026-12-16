@@ -7,12 +7,42 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
 const readTTLSeconds int64 = 300
+const restEntryLimit = 128
+
+var gitObjectPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/git/(blobs|commits|trees)/([0-9a-f]{40})$`)
+
+func (g *Gate) publicGitObject(r *http.Request, headers http.Header) string {
+	if r.Method != "GET" || r.URL.Scheme != "https" || r.URL.Host != "api.github.com" ||
+		r.URL.RawQuery != "" || r.URL.User != nil ||
+		len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Cookie")) != 0 || len(r.Header.Values("X-GitHub-OTP")) != 0 ||
+		!directive(headers, "public") || directive(headers, "private") {
+		return ""
+	}
+	match := gitObjectPath.FindStringSubmatch(r.URL.Path)
+	if match == nil || !slices.Contains(g.Policy.PermanentPublicRepositories, match[1]) {
+		return ""
+	}
+	return match[3]
+}
+
+func (g *Gate) immutableGitObject(r *http.Request, headers http.Header, body []byte) bool {
+	expected := g.publicGitObject(r, headers)
+	if expected == "" {
+		return false
+	}
+	var object struct {
+		SHA string `json:"sha"`
+	}
+	return json.Unmarshal(body, &object) == nil && object.SHA == expected
+}
 
 // statusRead names the reads the fleet polls to watch CI: run lists/views,
 // check runs and suites, commit statuses, and GraphQL queries (gh's status
@@ -40,11 +70,13 @@ func (g *Gate) readTTL(r *http.Request) int64 {
 
 // Cache identity describes the representation and credential, not the lane's
 // transport or conditional validator. Authorization remains inside the hash.
+var unkeyedReadHeaders = []string{"User-Agent", "If-None-Match", "If-Modified-Since",
+	"Cache-Control", "Pragma", "Connection", "Proxy-Connection",
+	"Proxy-Authorization", "Content-Length", "X-Request-Id"}
+
 func readKey(r *http.Request, body []byte) string {
 	h := r.Header.Clone()
-	for _, name := range []string{"User-Agent", "If-None-Match", "If-Modified-Since",
-		"Cache-Control", "Pragma", "Connection", "Proxy-Connection",
-		"Proxy-Authorization", "Content-Length", "X-Request-Id"} {
+	for _, name := range unkeyedReadHeaders {
 		h.Del(name)
 	}
 	if r.Method == "GET" {
@@ -54,18 +86,54 @@ func readKey(r *http.Request, body []byte) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(r.URL.String()+"\x00"+string(encoded)+"\x00"+string(body))))
 }
 
+func reusableResponse(r *http.Request, h http.Header) bool {
+	if directive(h, "no-store") || len(h.Values("Set-Cookie")) != 0 {
+		return false
+	}
+	for _, line := range h.Values("Vary") {
+		for _, raw := range strings.Split(line, ",") {
+			name := http.CanonicalHeaderKey(strings.TrimSpace(raw))
+			if name == "*" || name == "Host" || (r.Method == "GET" && name == "Content-Type") ||
+				slices.Contains(unkeyedReadHeaders, name) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (g *Gate) discardEntry(path, key string) error {
+	delete(g.validated, key)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func directive(h http.Header, wanted string) bool {
-	for _, item := range strings.Split(strings.ToLower(h.Get("Cache-Control")), ",") {
-		if strings.TrimSpace(strings.SplitN(item, "=", 2)[0]) == wanted {
-			return true
+	for _, line := range h.Values("Cache-Control") {
+		for _, item := range strings.Split(strings.ToLower(line), ",") {
+			if strings.TrimSpace(strings.SplitN(item, "=", 2)[0]) == wanted {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func freshEntry(r *http.Request, e Entry, now, ttl int64) bool {
-	if e.At <= 0 || now < e.At || directive(r.Header, "no-cache") || directive(r.Header, "no-store") ||
-		r.Header.Get("Pragma") == "no-cache" || directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
+func requiresRevalidation(r *http.Request) bool {
+	return directive(r.Header, "no-cache") || strings.EqualFold(r.Header.Get("Pragma"), "no-cache")
+}
+
+func freshEntry(r *http.Request, e Entry, now, ttl int64, immutable, revalidateMutable bool) bool {
+	if e.At <= 0 || now < e.At || requiresRevalidation(r) || directive(r.Header, "no-store") ||
+		directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
+		return false
+	}
+	if immutable {
+		return true
+	}
+	if revalidateMutable {
 		return false
 	}
 	if ttl <= 0 {
@@ -150,7 +218,7 @@ func (g *Gate) storeEntry(path string, entry Entry) error {
 	sort.Slice(items, func(i, j int) bool { return items[i].at < items[j].at })
 	count := len(items)
 	for _, item := range items {
-		if count <= 128 && total <= 64*1024*1024 {
+		if count <= restEntryLimit && total <= 64*1024*1024 {
 			break
 		}
 		if item.path == path {
@@ -159,6 +227,7 @@ func (g *Gate) storeEntry(path string, entry Entry) error {
 		if err := os.Remove(item.path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		delete(g.validated, strings.TrimSuffix(filepath.Base(item.path), ".json"))
 		total -= item.size
 		count--
 	}
