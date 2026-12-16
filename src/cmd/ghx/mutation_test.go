@@ -97,6 +97,9 @@ func TestRunMutationInvalidationFailureDoesNotReplay(t *testing.T) {
 // The test executable serves as both the client and a secretless fake gh.
 // No real GitHub command or daemon executable is reachable from this fixture.
 func TestMain(m *testing.M) {
+	if os.Getenv("GHX_TEST_SNAPSHOT_HELPER") == "1" {
+		runSnapshotHelper()
+	}
 	if os.Getenv("GHX_TEST_CLI_HELPER") == "1" {
 		switch os.Args[1] {
 		case "--ghx-client":
