@@ -30,7 +30,7 @@ find_real_gh() {
       resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/gh" || continue
       [ "$resolved" = "$SCRIPT_DIR/gh" ] && continue
       grep -q "ghx-shim" "$candidate" 2>/dev/null && continue
-      printf '%s\\n' "$candidate"
+      printf '%s\n' "$candidate"
       return 0
     fi
   done

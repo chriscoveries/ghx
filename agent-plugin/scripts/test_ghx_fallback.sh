@@ -29,7 +29,7 @@ chmod +x "$TMPDIR/shimbin/gh"
 # Stub real gh binary
 cat > "$TMPDIR/realbin/gh" << 'EOF'
 #!/bin/sh
-printf 'REAL_GH_CALLED:%s\\n' "$*"
+printf 'REAL_GH_CALLED:%s\n' "$*"
 EOF
 chmod +x "$TMPDIR/realbin/gh"
 
@@ -40,8 +40,8 @@ ln -s "$(command -v grep)" "$TMPDIR/minbin/grep"
 
 # Case 1: gh -> ghx -> failed install -> skips plugin/bin/gh and shimbin/gh -> execs realbin/gh
 out="$(
-  CLAUDE_PLUGIN_DATA="$TMPDIR/data" \\
-  PATH="$TMPDIR/plugin/bin:$TMPDIR/shimbin:$TMPDIR/realbin:$TMPDIR/minbin" \\
+  CLAUDE_PLUGIN_DATA="$TMPDIR/data" \
+  PATH="$TMPDIR/plugin/bin:$TMPDIR/shimbin:$TMPDIR/realbin:$TMPDIR/minbin" \
   bash "$TMPDIR/plugin/bin/gh" pr list 2>/dev/null
 )"
 if [ "$out" != "REAL_GH_CALLED:pr list" ]; then
@@ -52,8 +52,8 @@ fi
 # Case 2: ghx -> failed install with no real gh on PATH -> exits non-zero cleanly
 set +e
 err="$(
-  CLAUDE_PLUGIN_DATA="$TMPDIR/data" \\
-  PATH="$TMPDIR/plugin/bin:$TMPDIR/shimbin:$TMPDIR/minbin" \\
+  CLAUDE_PLUGIN_DATA="$TMPDIR/data" \
+  PATH="$TMPDIR/plugin/bin:$TMPDIR/shimbin:$TMPDIR/minbin" \
   bash "$TMPDIR/plugin/bin/ghx" pr list 2>&1 >/dev/null
 )"
 status=$?
