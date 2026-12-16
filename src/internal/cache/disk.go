@@ -6,10 +6,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
 )
+
+func snapshotByteLimit(maxSize int, maxBytes int64) int64 {
+	const maxLimit = math.MaxInt64 - 1
+	var limit int64 = 1024
+	if maxBytes > (maxLimit-limit)/2 {
+		return maxLimit
+	}
+	limit += maxBytes * 2
+	if int64(maxSize) > (maxLimit-limit)/8192 {
+		return maxLimit
+	}
+	return limit + int64(maxSize)*8192
+}
 
 // EnableDisk loads a private, bounded snapshot after the daemon holds its socket
 // lock. Only response bytes and hashed keys are saved; never auth environments.
@@ -22,12 +36,16 @@ func (c *Cache) EnableDisk(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
+	if c.maxSize <= 0 || c.maxBytes <= 0 {
+		c.diskPath = path
+		return nil
+	}
 	entries := []*Entry{}
 	f, err := os.Open(path)
 	if err == nil {
 		defer f.Close()
 		info, e := f.Stat()
-		limit := c.maxBytes*2 + int64(c.maxSize)*8192 + 1024
+		limit := snapshotByteLimit(c.maxSize, c.maxBytes)
 		if e != nil || !info.Mode().IsRegular() || !privateModeOK(info.Mode()) || info.Size() > limit {
 			return fmt.Errorf("unsafe or oversized disk cache")
 		}
