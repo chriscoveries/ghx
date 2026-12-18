@@ -341,7 +341,8 @@ func (c *Classifier) classifyAPI(args []string) Classification {
 			}
 		}
 	}
-	if endpoint == "" || endpoint == "graphql" {
+	rawPath, _, _ := strings.Cut(endpoint, "?")
+	if endpoint == "" || strings.EqualFold(strings.Trim(rawPath, "/"), "graphql") {
 		return mutation // GraphQL requires operation-aware classification before caching.
 	}
 	mutation = apiScope(mutation, args, endpoint, hostname)
