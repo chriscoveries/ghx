@@ -398,26 +398,38 @@ func TestWriteInvalidatesOnlyItsRepo(t *testing.T) {
 		calls[r.URL.Path]++
 		return response(200, fixture(t), http.Header{"Etag": []string{`"r"`}}), nil
 	})
+	aRoot := "/repos/o/a"
 	a := "/repos/o/a/pulls/1"
 	b := "/repos/o/b/pulls/1"
+	aSibling := "/repos/o/a-sdk/pulls/1"
 	read := func(path string) *http.Response {
 		v := g.RoundTrip(req("GET", path), caller)
 		content(t, v)
 		return v
 	}
+	read(aRoot)
 	read(a)
 	read(b)
+	read(aSibling)
 	// A write in repo a.
 	write := g.RoundTrip(req("POST", "/repos/o/a/issues"), caller)
 	write.Body.Close()
-	// Repo a must go upstream again; repo b must still be served from cache.
+	// Repo a (root and sub-paths) must go upstream again; repo b and prefix-sibling repos must remain cached.
+	read(aRoot)
 	read(a)
 	after := read(b)
 	if after.Header.Get("X-Ghgate-Cache") != "hit" {
 		t.Fatal("write in repo a dropped repo b's cached read")
 	}
-	if calls[a] != 2 || calls[b] != 1 {
-		t.Fatalf("calls a=%d b=%d", calls[a], calls[b])
+	afterSibling := read(aSibling)
+	if afterSibling.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("write in repo a dropped prefix-sibling repo's cached read")
+	}
+	if calls[aRoot] != 2 || calls[a] != 2 || calls[b] != 1 || calls[aSibling] != 1 {
+		t.Fatalf("calls aRoot=%d a=%d b=%d aSibling=%d", calls[aRoot], calls[a], calls[b], calls[aSibling])
+	}
+	if repoScope("/repos/o/") != "" || repoScope("/repos//r") != "" {
+		t.Fatalf("malformed repo path must not produce a repo scope")
 	}
 	// A non-repo write cannot be scoped, so it still clears everything.
 	write = g.RoundTrip(req("POST", "/notifications"), caller)

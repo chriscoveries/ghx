@@ -699,7 +699,7 @@ func (g *Gate) floor(category string) int {
 // or "" when the request is not repo-scoped and a write must clear everything.
 func repoScope(path string) string {
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	if len(parts) >= 3 && parts[0] == "repos" {
+	if len(parts) >= 3 && parts[0] == "repos" && parts[1] != "" && parts[2] != "" {
 		return "/repos/" + parts[1] + "/" + parts[2]
 	}
 	return ""
@@ -717,7 +717,7 @@ func (g *Gate) clearREST(scope string) {
 			continue
 		}
 		var e Entry
-		if json.Unmarshal(b, &e) != nil || e.URL == "" || strings.HasPrefix(e.URL, scope) {
+		if json.Unmarshal(b, &e) != nil || e.URL == "" || e.URL == scope || strings.HasPrefix(e.URL, scope+"/") {
 			os.Remove(p)
 		}
 	}
