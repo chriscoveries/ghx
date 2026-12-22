@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,6 +138,9 @@ func parseSnapshotArgs(args []string) (snapshotOptions, error) {
 			return opts, fmt.Errorf("unknown argument %q", a)
 		}
 	}
+	if opts.fresh && opts.allowStale {
+		return opts, fmt.Errorf("--fresh and --allow-stale cannot be combined")
+	}
 	parts := strings.Split(repo, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return opts, fmt.Errorf("snapshot needs -R owner/name")
@@ -184,10 +189,10 @@ func applySnapshotProxy(fresh bool) error {
 
 func handleSnapshot(cfg *config.Config, args []string) {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Println("Usage: ghx snapshot -R owner/name [--limit N] [--fresh]")
+		fmt.Println("Usage: ghx snapshot -R owner/name [--limit N] [--fresh | --allow-stale]")
 		fmt.Println("  --limit N   open PRs to return, 1..100 (default 100)")
 		fmt.Println("  --fresh     bypass the shared window; authority decisions only")
-		fmt.Println("  --allow-stale  accept a cached body the gate marked stale (exit 3 otherwise)")
+		fmt.Println("  --allow-stale  accept a cached body the gate marked stale (exit 3 otherwise); conflicts with --fresh")
 		fmt.Println()
 		fmt.Println("One batched GraphQL read of a repo: default branch head, open PRs,")
 		fmt.Println("each head's checks. Shared through the gate window; --fresh is for")
@@ -221,54 +226,60 @@ func handleSnapshot(cfg *config.Config, args []string) {
 			code = e.ExitCode()
 		}
 	}
-	header, body, split := splitGHResponse(out)
-	if !split {
-		os.Stdout.Write(out)
-	} else {
-		os.Stdout.Write(body)
+	header, body, responseErr := splitGHResponse(out)
+	if responseErr != nil {
+		fmt.Fprintln(os.Stderr, "ghx snapshot:", responseErr)
 		if code == 0 {
-			code = staleExit(header, opts.allowStale)
+			code = 1
 		}
+	}
+	os.Stdout.Write(body)
+	if code == 0 {
+		code = staleExit(header, opts.allowStale)
 	}
 	call.finish(false, code)
 	os.Exit(code)
 }
 
 // splitGHResponse separates the status line and headers that `gh api -i`
-// prints from the JSON body. The blank line ends the header block.
-func splitGHResponse(raw []byte) (map[string]string, []byte, bool) {
-	sep := []byte("\r\n\r\n")
-	idx := bytes.Index(raw, sep)
-	skip := len(sep)
-	if idx < 0 {
-		sep = []byte("\n\n")
-		idx = bytes.Index(raw, sep)
-		skip = len(sep)
+// prints from the JSON body. Only the headers go through net/http: gh has
+// already decoded the body, so Content-Length and Transfer-Encoding must not
+// cause another read or decode. The returned body preserves its exact bytes.
+func splitGHResponse(raw []byte) (http.Header, []byte, error) {
+	idx, skip := bytes.Index(raw, []byte("\r\n\r\n")), 4
+	if lf := bytes.Index(raw, []byte("\n\n")); lf >= 0 && (idx < 0 || lf < idx) {
+		idx, skip = lf, 2
 	}
 	if idx < 0 {
-		return nil, raw, false
+		return nil, nil, fmt.Errorf("missing complete HTTP response headers from gh api -i")
 	}
-	header := map[string]string{}
-	for _, line := range strings.Split(string(raw[:idx]), "\n") {
-		line = strings.TrimRight(line, "\r")
-		name, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		header[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(value)
+	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw[:idx+skip])), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid HTTP response headers from gh api -i: %w", err)
 	}
-	return header, raw[idx+skip:], true
+	// The response reader contains header bytes only and owns no external
+	// resource. Closing it cannot consume or transform the returned body.
+	response.Body.Close()
+	stale := response.Header.Values("X-Ghgate-Stale")
+	if len(stale) > 1 || (len(stale) == 1 && stale[0] != "true" && stale[0] != "false") {
+		return nil, nil, fmt.Errorf("invalid or duplicate X-Ghgate-Stale response header")
+	}
+	body := raw[idx+skip:]
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return response.Header, body, fmt.Errorf("GitHub returned HTTP %d", response.StatusCode)
+	}
+	return response.Header, body, nil
 }
 
 // staleExit refuses to let a planning read pass as current when the gate
 // answered from a cached body it marked stale. The body stays untouched on
 // stdout; the refusal is the exit code, so a controller cannot schedule work
 // off an outage without noticing.
-func staleExit(header map[string]string, allowStale bool) int {
-	if header["x-ghgate-stale"] != "true" {
+func staleExit(header http.Header, allowStale bool) int {
+	if header.Get("X-Ghgate-Stale") != "true" {
 		return 0
 	}
-	age := header["age"]
+	age := header.Get("Age")
 	if age == "" {
 		age = "unknown"
 	}
