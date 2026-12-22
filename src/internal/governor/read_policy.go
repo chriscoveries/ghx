@@ -63,7 +63,7 @@ func directive(h http.Header, wanted string) bool {
 	return false
 }
 
-func freshEntry(r *http.Request, e Entry, now, ttl int64) bool {
+func freshEntry(r *http.Request, e Entry, now, ttl int64, patient bool) bool {
 	if e.At <= 0 || now < e.At || directive(r.Header, "no-cache") || directive(r.Header, "no-store") ||
 		r.Header.Get("Pragma") == "no-cache" || directive(e.Header, "no-cache") || directive(e.Header, "no-store") {
 		return false
@@ -74,7 +74,10 @@ func freshEntry(r *http.Request, e Entry, now, ttl int64) bool {
 	// Status reads are shared box-wide on their own window: GitHub advertises a
 	// 60s max-age on check-runs, but many lanes poll the same repo far faster
 	// than that, and one upstream read per window is what removes the load.
-	if !statusRead(r) {
+	// A patient caller accepts staleness up to its own limit, upstream
+	// max-age included; the entry's no-cache/no-store directives above still
+	// forbid the reuse outright, because those are correctness, not freshness.
+	if !statusRead(r) && !patient {
 		for _, item := range strings.Split(strings.ToLower(e.Header.Get("Cache-Control")), ",") {
 			key, value, _ := strings.Cut(strings.TrimSpace(item), "=")
 			if key == "max-age" {
@@ -148,9 +151,13 @@ func (g *Gate) storeEntry(path string, entry Entry) error {
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].at < items[j].at })
+	maxEntries := g.Policy.CacheEntries
+	if maxEntries <= 0 {
+		maxEntries = 128
+	}
 	count := len(items)
 	for _, item := range items {
-		if count <= 128 && total <= 64*1024*1024 {
+		if count <= maxEntries && total <= 64*1024*1024 {
 			break
 		}
 		if item.path == path {

@@ -25,6 +25,13 @@ type Class struct {
 	// Exempt callers are never refused by the cap (recovery and merge
 	// authority). They are still shadow-counted.
 	Exempt bool
+	// MaxAge is how many seconds old a stored answer may be for this caller:
+	// patience belongs to the reader, never to the entry, so one patient
+	// caller takes an answer up to its limit while every other caller still
+	// gets the shared window on the same entry. 0 means the shared TTLs.
+	// Explicit no-cache and revalidation always win over it, so authority
+	// flows — they revalidate — cannot become patient even by class default.
+	MaxAge int64
 }
 type Policy struct {
 	// Floor is the last line for reads: stop when GitHub reports fewer than
@@ -44,6 +51,11 @@ type Policy struct {
 	// is detection. Whatever automation forgot its name hits the low cap
 	// quickly, and the log line then names its parent process chain.
 	UnnamedHourly int
+	// CacheEntries is the count cap on stored reads; 0 means 128. Patient
+	// readers are pointless when entries do not survive their patience: a
+	// fleet polling hundreds of distinct objects evicts a 128-entry cache
+	// in about a minute. The size cap bounds what raising this costs.
+	CacheEntries int
 }
 type Rate struct {
 	Remaining      int
@@ -91,6 +103,11 @@ type Gate struct {
 	Now           func() time.Time
 	mu            sync.Mutex
 	Invalidate    func()
+	// chainLogged stamps when an unnamed caller's parent chain was last
+	// logged: a process may put anything into its name, and a storm of
+	// over-cap unnamed calls must not fill the log — one line a minute
+	// per chain still names the program within a minute.
+	chainLogged map[string]int64
 }
 
 // UnknownPolicyFields reports the keys in raw that the Policy struct does not
@@ -150,6 +167,15 @@ func LoadPolicy(dir string) (Policy, []string, error) {
 	return pol, UnknownPolicyFields(b, pol), nil
 }
 
+// chainLogDue rates the unnamed-caller log line to once a minute per chain.
+func (g *Gate) chainLogDue(chain string, now int64) bool {
+	if now-g.chainLogged[chain] < 60 {
+		return false
+	}
+	g.chainLogged[chain] = now
+	return true
+}
+
 // CapsSummary reports the enforcement switch and how many caller overrides
 // and classes carry an hourly cap, for the startup line: what is armed must
 // never be something an operator has to guess.
@@ -168,7 +194,7 @@ func (p Policy) CapsSummary() (enforce bool, callers, classes int) {
 }
 
 func New(dir string) (*Gate, error) {
-	g := &Gate{Dir: dir, State: State{Rates: map[string]Rate{}, Calls: map[string][]int64{}, Counts: map[string]int64{}}, Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}, Now: time.Now}
+	g := &Gate{Dir: dir, State: State{Rates: map[string]Rate{}, Calls: map[string][]int64{}, Counts: map[string]int64{}}, Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}, Now: time.Now, chainLogged: map[string]int64{}}
 	if err := os.MkdirAll(filepath.Join(dir, "rest"), 0700); err != nil {
 		return nil, err
 	}
@@ -418,7 +444,11 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		if c.Revalidate {
 			return nil
 		}
-		if e.At > 0 && now-e.At <= 3600 {
+		limit := int64(3600)
+		if cls.MaxAge > limit {
+			limit = cls.MaxAge
+		}
+		if e.At > 0 && now-e.At <= limit {
 			g.State.Counts["stale"]++
 			h := e.Header.Clone()
 			h.Set("X-Ghgate-Stale", "true")
@@ -454,7 +484,12 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	if unnamed {
 		caller = "unnamed"
 	}
-	if reason == "" && cacheable && freshEntry(r, e, now, g.readTTL(r)) {
+	ttl := g.readTTL(r)
+	patient := cls.MaxAge > 0
+	if patient {
+		ttl = cls.MaxAge
+	}
+	if reason == "" && cacheable && freshEntry(r, e, now, ttl, patient) {
 		g.State.Counts["hit"]++
 		// A hit costs the box nothing, but it is still this caller being served:
 		// without this stamp the report cannot tell a lane that reads once from
@@ -484,10 +519,11 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 			reason = fmt.Sprintf("caller hourly cap %d/h", hourly)
 		} else {
 			g.State.Calls["shadowcap:"+caller] = append(g.keep("shadowcap:"+caller, now-3600), now)
-			if unnamed {
+			if unnamed && g.chainLogDue(c.Proc, now) {
 				// The cap is low on purpose: the next unnamed mass is found in
-				// a minute, and this line says which program it is.
-				fmt.Fprintf(os.Stderr, "ghgate: unnamed caller over the shadow cap, parent chain: %s\n", c.Proc)
+				// a minute, and this line says which program it is. Quoted,
+				// because a process may put anything into its own name.
+				fmt.Fprintf(os.Stderr, "ghgate: unnamed caller over the shadow cap, parent chain: %q\n", c.Proc)
 			}
 		}
 	}
