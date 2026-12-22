@@ -16,8 +16,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -45,6 +50,7 @@ jobs:
           path: coverage.out
 
   lint:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +75,10 @@ jobs:
       ref: ${{ inputs.ref }}
 
   daily-test:
-    if: github.event_name != 'pull_request'
+    # The nightly run, and the release gate (Release calls this workflow, so
+    # github.workflow is the caller's name): releases ship macOS binaries.
+    if: github.event_name == 'schedule' || github.workflow == 'Release'
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -81,7 +90,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          go-version-file: go.mod
 
       - name: Build
         run: go build ./...
