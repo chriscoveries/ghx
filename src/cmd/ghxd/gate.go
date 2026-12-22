@@ -17,11 +17,28 @@ func runGate(args []string) {
 	flags := flag.NewFlagSet("gate", flag.ExitOnError)
 	dir := flags.String("dir", "", "private state directory")
 	addr := flags.String("addr", "127.0.0.1:18771", "loopback listener")
+	check := flags.Bool("check", false, "validate the policy file and exit: status 1 on any unknown field")
 	flags.Parse(args)
 	g, err := governor.New(*dir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if *check {
+		// The install step runs this before the daemon ever starts: a field
+		// the gate does not know is inert configuration, and the operator who
+		// wrote it believes in a protection that does not exist.
+		if len(g.PolicyUnknown) > 0 {
+			for _, f := range g.PolicyUnknown {
+				fmt.Fprintf(os.Stderr, "unknown policy field: %s\n", f)
+			}
+			os.Exit(1)
+		}
+		fmt.Println("policy check: clean")
+		return
+	}
+	if len(g.PolicyUnknown) > 0 {
+		fmt.Fprintf(os.Stderr, "POLICY UNKNOWN FIELDS (inert configuration, service continues): %v\n", g.PolicyUnknown)
 	}
 	// Gate policy and credential material are installed locally by devmsg.
 	g.Invalidate = func() {
