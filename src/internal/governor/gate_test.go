@@ -76,9 +76,10 @@ func TestETag304AndWrites(t *testing.T) {
 			t.Fatal("304 failed to restore captured body")
 		}
 	}
-	// Two calls left the box (one 200 and one 304 revalidation), so the
-	// caller has two stamps: hour_calls counts calls, not quota.
-	if g.State.Counts["304"] != 1 || len(g.State.Calls["codex-A"]) != 2 {
+	// Two calls left the box (one 200 and one 304 revalidation). Only the 200
+	// costs quota and stamps the caller; the 304 stands in its own series.
+	if g.State.Counts["304"] != 1 || len(g.State.Calls["codex-A"]) != 1 ||
+		len(g.State.Calls["304:codex-A"]) != 1 {
 		t.Fatal(g.State)
 	}
 	for i := 0; i < 2; i++ {
@@ -522,8 +523,8 @@ func TestRefusalAndRevalidationStampPerCaller(t *testing.T) {
 	if got := g.RevalidatedCalls(); got["codex-A"] != 1 {
 		t.Fatal("304 revalidation not stamped per caller", g.State.Calls)
 	}
-	if got := g.HourCalls(); got["codex-A"] != 2 {
-		t.Fatal("a revalidation is still a call", got)
+	if got := g.HourCalls(); got["codex-A"] != 1 {
+		t.Fatal("a revalidation costs no quota and does not count", got)
 	}
 }
 
@@ -740,29 +741,6 @@ func TestCapsSummaryCountsArmed(t *testing.T) {
 	}
 }
 
-func TestRevalidationSeriesAlongsideCallerSeries(t *testing.T) {
-	g := setup(t)
-	now := int64(10000)
-	g.Now = func() time.Time { return time.Unix(now, 0) }
-	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("If-None-Match") != "" {
-			return response(304, nil, http.Header{"Etag": []string{`"x"`}}), nil
-		}
-		return response(200, fixture(t), http.Header{"Etag": []string{`"x"`}}), nil
-	})
-	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // plain upstream call, stores entry
-	now += 310                                            // past the 300 s read TTL: revalidate
-	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // conditional, 304
-	hour := now - (now % 3600)
-	key := "|" + strconv.FormatInt(hour, 10)
-	if g.State.Hours["codex-A"+key] != 2 {
-		t.Fatal("caller series should count both attempts", g.State.Hours)
-	}
-	if g.State.Hours["304:codex-A"+key] != 1 {
-		t.Fatal("304 series should count the revalidation alone", g.State.Hours)
-	}
-}
-
 func TestUnnamedCallerShadowCapAndKey(t *testing.T) {
 	g := setup(t)
 	now := int64(10000)
@@ -815,5 +793,142 @@ func TestUnnamedCapIsTheLowerOne(t *testing.T) {
 	}
 	if n := len(g.State.Calls["shadowcap:unnamed"]); n != 1 {
 		t.Fatal("the lower cap must win", n)
+	}
+}
+
+func patientSetup(t *testing.T) (*Gate, *int64) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner"}
+	g.Policy.Classes["patient"] = Class{Identity: "owner", MaxAge: 3600}
+	return g, &now
+}
+
+func TestPatientCallerReadsOlderEntry(t *testing.T) {
+	g, nowp := patientSetup(t)
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/shared-object"), caller)) // stored at t0
+	*nowp += 400                                                  // past the 300 s default
+	v := g.RoundTrip(req("GET", "/shared-object"), Caller{Lane: "reader-a", Class: "patient"})
+	if v.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("patient caller should read the 400 s entry")
+	}
+	content(t, v)
+	if upstream != 1 {
+		t.Fatal("patient hit went upstream")
+	}
+	// same entry, impatient caller: still the shared window
+	v = g.RoundTrip(req("GET", "/shared-object"), caller)
+	if v.Header.Get("X-Ghgate-Cache") == "hit" {
+		t.Fatal("impatient caller served the old entry")
+	}
+	content(t, v)
+}
+
+func TestRevalidateBeatsClassPatience(t *testing.T) {
+	g, nowp := patientSetup(t)
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/authority-object"), caller))
+	*nowp += 100 // inside even the shared window: only revalidation proves the point
+	v := g.RoundTrip(req("GET", "/authority-object"), Caller{Lane: "authority", Class: "patient", Revalidate: true})
+	if v.Header.Get("X-Ghgate-Cache") == "hit" {
+		t.Fatal("a revalidating authority caller became patient")
+	}
+	content(t, v)
+	if upstream != 2 {
+		t.Fatal("revalidation did not go upstream", upstream)
+	}
+}
+
+func TestWriteWipeOwnNextRead(t *testing.T) {
+	g, nowp := patientSetup(t)
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/issues/1"), caller)) // stored
+	*nowp += 30
+	w := req("POST", "/repos/o/r/issues")
+	w.Body = io.NopCloser(strings.NewReader(`{"title":"x"}`))
+	content(t, g.RoundTrip(w, caller)) // the write wipes the repo's entries
+	v := g.RoundTrip(req("GET", "/repos/o/r/issues/1"), caller)
+	if v.Header.Get("X-Ghgate-Cache") == "hit" {
+		t.Fatal("read after own write came from the pre-write entry")
+	}
+	content(t, v)
+	if upstream != 3 {
+		t.Fatal("expected read, write, read upstream", upstream)
+	}
+}
+
+func TestRefusalServesStoredWithAge(t *testing.T) {
+	g, nowp := patientSetup(t)
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/kept-object"), caller)) // stored
+	*nowp += 500                                                // past every shared window
+	g.State.Rates["owner/core"] = Rate{Remaining: 100, Reset: *nowp + 3600}
+	v := g.RoundTrip(req("GET", "/kept-object"), caller) // floor refuses, stored answers
+	if v.StatusCode != 200 || v.Header.Get("X-Ghgate-Stale") != "true" {
+		t.Fatal("refusal did not serve the stored answer")
+	}
+	if v.Header.Get("Age") == "" {
+		t.Fatal("no age header on the stored answer")
+	}
+	content(t, v)
+}
+
+func TestChainLogRatedOnceAMinute(t *testing.T) {
+	g := setup(t)
+	if !g.chainLogDue("chain-a", 10000) {
+		t.Fatal("first line for a chain must print")
+	}
+	if g.chainLogDue("chain-a", 10030) {
+		t.Fatal("repeat inside the minute must be silent")
+	}
+	if !g.chainLogDue("chain-b", 10030) {
+		t.Fatal("the rate is per chain")
+	}
+	if !g.chainLogDue("chain-a", 10061) {
+		t.Fatal("the chain prints again after a minute")
+	}
+}
+
+func TestRevalidationDoesNotCountAgainstCaller(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("If-None-Match") != "" {
+			return response(304, nil, http.Header{"Etag": []string{`"p"`}}), nil
+		}
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/watched-object"), caller)) // stored
+	now += 400                                                     // past the shared window
+	content(t, g.RoundTrip(req("GET", "/watched-object"), caller)) // revalidates, 304
+	if len(g.State.Calls["codex-A"]) != 1 {
+		t.Fatal("the 304 still counts against the caller", g.State.Calls["codex-A"])
+	}
+	if len(g.State.Calls["304:codex-A"]) != 1 {
+		t.Fatal("the revalidation is missing from its own column")
+	}
+	hour := int64(10000) - (10000 % 3600)
+	if g.State.Hours["codex-A|"+strconv.FormatInt(hour, 10)] != 1 {
+		t.Fatal("the hour series still counts the 304")
+	}
+	if g.State.Hours["304:codex-A|"+strconv.FormatInt(hour, 10)] != 1 {
+		t.Fatal("the 304 hour column is missing")
 	}
 }
