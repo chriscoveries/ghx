@@ -49,12 +49,12 @@ tar -xzf "${TMPDIR}/${TARBALL}" -C "$TMPDIR"
 echo "Installing to ${INSTALL_DIR}..."
 if [ -w "$INSTALL_DIR" ]; then
   cp "${TMPDIR}/ghx" "${TMPDIR}/ghxd" "$INSTALL_DIR/"
+  chmod +x "${INSTALL_DIR}/ghx" "${INSTALL_DIR}/ghxd"
 else
   echo "(requires sudo)"
   sudo cp "${TMPDIR}/ghx" "${TMPDIR}/ghxd" "$INSTALL_DIR/"
+  sudo chmod +x "${INSTALL_DIR}/ghx" "${INSTALL_DIR}/ghxd"
 fi
-
-chmod +x "${INSTALL_DIR}/ghx" "${INSTALL_DIR}/ghxd"
 
 echo ""
 echo "✓ ghx  installed to ${INSTALL_DIR}/ghx"
@@ -80,11 +80,12 @@ exec ghx "$@"'
 install_shim() {
   if [ -w "$INSTALL_DIR" ]; then
     printf '%s\n' "$GH_SHIM" > "${INSTALL_DIR}/gh"
+    chmod +x "${INSTALL_DIR}/gh"
   else
     echo "(requires sudo for gh shim)"
     printf '%s\n' "$GH_SHIM" | sudo tee "${INSTALL_DIR}/gh" > /dev/null
+    sudo chmod +x "${INSTALL_DIR}/gh"
   fi
-  chmod +x "${INSTALL_DIR}/gh"
   echo "✓ gh   shim installed to ${INSTALL_DIR}/gh (redirects to ghx)"
 }
 
