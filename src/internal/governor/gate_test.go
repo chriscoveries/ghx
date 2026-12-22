@@ -762,3 +762,58 @@ func TestRevalidationSeriesAlongsideCallerSeries(t *testing.T) {
 		t.Fatal("304 series should count the revalidation alone", g.State.Hours)
 	}
 }
+
+func TestUnnamedCallerShadowCapAndKey(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner"} // class uncapped
+	g.Policy.UnnamedHourly = 2
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	anon := Caller{Lane: "", Cwd: "", Class: "owner", Proc: "gh<bash<python3"}
+	for i := 0; i < 3; i++ {
+		now += 10
+		v := g.RoundTrip(req("GET", "/anon?"+strconv.Itoa(i)), anon)
+		if v.StatusCode != 200 {
+			t.Fatal("shadow mode refused an unnamed call")
+		}
+		content(t, v)
+	}
+	// calls 2 and 3 were at/over the cap of 2 minus the first: one stamp per over-cap call
+	if n := len(g.State.Calls["shadowcap:unnamed"]); n != 1 {
+		t.Fatal("unnamed shadow stamps", n)
+	}
+	if len(g.State.Calls["unnamed"]) != 3 {
+		t.Fatal("unnamed calls keyed", len(g.State.Calls["unnamed"]))
+	}
+	// a named caller of the same class stays uncapped
+	v := g.RoundTrip(req("GET", "/named"), caller)
+	if v.StatusCode != 200 {
+		t.Fatal("named caller hit the unnamed cap")
+	}
+	content(t, v)
+	if len(g.State.Calls["shadowcap:codex-A"]) != 0 {
+		t.Fatal("named caller stamped")
+	}
+}
+
+func TestUnnamedCapIsTheLowerOne(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner", Hourly: 100}
+	g.Policy.UnnamedHourly = 2
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	anon := Caller{Class: "owner"}
+	for i := 0; i < 3; i++ {
+		now += 10
+		content(t, g.RoundTrip(req("GET", "/low?"+strconv.Itoa(i)), anon))
+	}
+	if n := len(g.State.Calls["shadowcap:unnamed"]); n != 1 {
+		t.Fatal("the lower cap must win", n)
+	}
+}

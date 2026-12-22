@@ -169,8 +169,8 @@ func applySnapshotProxy(fresh bool) error {
 	if dir == "" {
 		return fmt.Errorf("GHX_GATE_DIR missing; run devmsg box install-ghx")
 	}
-	lane := os.Getenv("GH_CALLER")
-	os.Setenv("HTTPS_PROXY", governor.ProxyURL(addr, governor.Caller{Lane: lane, Class: "automation", Revalidate: fresh}, dir))
+	lane, proc := resolveIdentity()
+	os.Setenv("HTTPS_PROXY", governor.ProxyURL(addr, governor.Caller{Lane: lane, Class: "automation", Revalidate: fresh, Proc: proc}, dir))
 	os.Setenv("HTTP_PROXY", os.Getenv("HTTPS_PROXY"))
 	os.Setenv("NO_PROXY", "")
 	os.Setenv("SSL_CERT_FILE", filepath.Join(dir, "ca.pem"))

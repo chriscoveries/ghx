@@ -15,22 +15,7 @@ import (
 )
 
 func prepareFleet(args []string) error {
-	caller := os.Getenv("GH_CALLER")
-	if caller == "" {
-		caller = os.Getenv("CODEX_LANE")
-	}
-	if caller == "" {
-		caller = os.Getenv("DEVMSG_LANE")
-	}
-	// CCCC actors do not export CODEX_LANE/DEVMSG_LANE; without this the whole
-	// fleet collapses into one hostname caller and per-actor reporting is lost.
-	if caller == "" {
-		caller = os.Getenv("CCCC_ACTOR_ID")
-	}
-	if caller == "" {
-		host, _ := os.Hostname()
-		caller = host + ":" + os.Getenv("USER")
-	}
+	caller, proc := resolveIdentity()
 	os.Setenv("GH_CALLER", caller)
 	addr := os.Getenv("GHX_GATE_ADDR")
 	if addr == "" {
@@ -52,7 +37,7 @@ func prepareFleet(args []string) error {
 		return fmt.Errorf("box gate unavailable; run devmsg box install-ghx")
 	}
 	_, noCache, _ := parseGHXFlags(args)
-	os.Setenv("HTTPS_PROXY", governor.ProxyURL(addr, governor.Caller{Lane: caller, Class: "automation", Revalidate: noCache}, dir))
+	os.Setenv("HTTPS_PROXY", governor.ProxyURL(addr, governor.Caller{Lane: caller, Class: "automation", Revalidate: noCache, Proc: proc}, dir))
 	os.Setenv("HTTP_PROXY", os.Getenv("HTTPS_PROXY"))
 	os.Setenv("NO_PROXY", "")
 	os.Setenv("SSL_CERT_FILE", filepath.Join(dir, "ca.pem"))
@@ -149,4 +134,49 @@ func (call *callLog) runDirect(path string, args []string) {
 	}
 	call.finish(false, code)
 	os.Exit(code)
+}
+
+// resolveIdentity names the caller from the environment. When no identity
+// variable exists at all it does not invent a hostname mask: the lane stays
+// empty so the gate sees the call as unnamed, and the second return value
+// carries the parent process chain as the evidence of which program it is.
+func resolveIdentity() (string, string) {
+	for _, v := range []string{"GH_CALLER", "CODEX_LANE", "DEVMSG_LANE", "CCCC_ACTOR_ID"} {
+		if c := os.Getenv(v); c != "" {
+			return c, ""
+		}
+	}
+	return "", parentChain()
+}
+
+// parentChain walks /proc parents and returns the process names nearest
+// first, best-effort: any unreadable link ends the walk. On systems without
+// /proc the chain is simply empty and the caller stays honestly unnamed.
+func parentChain() string {
+	names := []string{}
+	pid := os.Getppid()
+	for depth := 0; depth < 8 && pid > 1; depth++ {
+		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		if err != nil {
+			break
+		}
+		names = append(names, strings.TrimSpace(string(comm)))
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			break
+		}
+		// the parent pid is the fourth field, after the parenthesised comm
+		rest := string(stat)
+		end := strings.LastIndex(rest, ")")
+		if end < 0 || len(rest) < end+4 {
+			break
+		}
+		var state byte
+		var next int
+		if _, err := fmt.Sscanf(rest[end+2:], "%c %d", &state, &next); err != nil {
+			break
+		}
+		pid = next
+	}
+	return strings.Join(names, "<")
 }

@@ -39,6 +39,11 @@ type Policy struct {
 	// EnforceCaps gives the caps teeth. While false the gate only counts
 	// what a cap would have refused, under "shadowcap:" per caller.
 	EnforceCaps bool
+	// UnnamedHourly is the cap for a call carrying no identity at all: no
+	// lane, no working directory. It is meant to be low — its real purpose
+	// is detection. Whatever automation forgot its name hits the low cap
+	// quickly, and the log line then names its parent process chain.
+	UnnamedHourly int
 }
 type Rate struct {
 	Remaining      int
@@ -68,6 +73,11 @@ type Caller struct {
 	Lane, Cwd, Class string
 	Essential        bool
 	Revalidate       bool
+	// Proc is the parent process chain a client captured when no identity
+	// variable was set at all. It is attribution evidence, never a name to
+	// cap on: an unnamed caller is capped as unnamed, and Proc tells the
+	// operator which program that was.
+	Proc string
 }
 type Gate struct {
 	Dir    string
@@ -440,6 +450,10 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	if caller == "" {
 		caller = c.Cwd
 	}
+	unnamed := caller == ""
+	if unnamed {
+		caller = "unnamed"
+	}
 	if reason == "" && cacheable && freshEntry(r, e, now, g.readTTL(r)) {
 		g.State.Counts["hit"]++
 		// A hit costs the box nothing, but it is still this caller being served:
@@ -461,11 +475,20 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	// would not have consumed budget either way. In shadow mode the over-cap
 	// call is served and stamped, so caps can be sized from measurement
 	// before they have teeth; exempt callers are stamped but never refused.
-	if cls.Hourly > 0 && len(kept) >= cls.Hourly && !freeMeasurement && reason == "" {
+	hourly := cls.Hourly
+	if unnamed && g.Policy.UnnamedHourly > 0 && (hourly == 0 || g.Policy.UnnamedHourly < hourly) {
+		hourly = g.Policy.UnnamedHourly
+	}
+	if hourly > 0 && len(kept) >= hourly && !freeMeasurement && reason == "" {
 		if g.Policy.EnforceCaps && !cls.Exempt {
-			reason = fmt.Sprintf("caller hourly cap %d/h", cls.Hourly)
+			reason = fmt.Sprintf("caller hourly cap %d/h", hourly)
 		} else {
 			g.State.Calls["shadowcap:"+caller] = append(g.keep("shadowcap:"+caller, now-3600), now)
+			if unnamed {
+				// The cap is low on purpose: the next unnamed mass is found in
+				// a minute, and this line says which program it is.
+				fmt.Fprintf(os.Stderr, "ghgate: unnamed caller over the shadow cap, parent chain: %s\n", c.Proc)
+			}
 		}
 	}
 
