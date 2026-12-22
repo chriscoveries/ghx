@@ -526,3 +526,172 @@ func TestRefusalAndRevalidationStampPerCaller(t *testing.T) {
 		t.Fatal("a revalidation is still a call", got)
 	}
 }
+
+func TestUnknownPolicyFieldsReported(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"Floor":500,"BoxHourly":500,"Classes":{"owner":{"Identity":"owner","Hourly":150,"PerMinute":3}},"Callers":{"lane-a":{"Identity":"owner","Hourly":60,"Typo":1}}}`
+	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"BoxHourly": true, "Classes.owner.PerMinute": true, "Callers.lane-a.Typo": true}
+	if len(g.PolicyUnknown) != len(want) {
+		t.Fatalf("unknown fields %v", g.PolicyUnknown)
+	}
+	for _, f := range g.PolicyUnknown {
+		if !want[f] {
+			t.Fatal("unexpected field", f)
+		}
+	}
+	// known fields still decode, including the cap keys
+	if g.Policy.Classes["owner"].Hourly != 150 || g.Policy.Callers["lane-a"].Hourly != 60 {
+		t.Fatal("known fields lost")
+	}
+}
+
+func TestUnknownPolicyFieldsCleanWhenExact(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"Floor":500,"StatusTTL":120,"Classes":{"owner":{"Identity":"owner","Hourly":150,"Exempt":true}},"Tokens":{},"Callers":{"lane-a":{"Identity":"owner","Hourly":60,"Exempt":false}},"Floors":{"core":500},"EnforceCaps":false}`
+	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	g, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.PolicyUnknown) != 0 {
+		t.Fatal("clean policy flagged", g.PolicyUnknown)
+	}
+}
+
+func TestCallerCapShadowServesAndCounts(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner", Hourly: 3}
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	for i := 0; i < 5; i++ {
+		now += 10
+		v := g.RoundTrip(req("GET", "/shadow?"+strconv.Itoa(i)), caller)
+		if v.StatusCode != 200 {
+			t.Fatal("shadow mode refused a call")
+		}
+		content(t, v)
+	}
+	// calls 4 and 5 exceeded the cap of 3: two shadow stamps, none refused
+	if n := len(g.State.Calls["shadowcap:codex-A"]); n != 2 {
+		t.Fatal("shadow stamps", n)
+	}
+	if len(g.State.Calls["refused:codex-A"]) != 0 {
+		t.Fatal("shadow mode refused")
+	}
+	// the per-hour series recorded every upstream-consuming call
+	hour := now - (now % 3600)
+	if n := g.State.Hours["codex-A|"+strconv.FormatInt(hour, 10)]; n != 5 {
+		t.Fatal("hour series", n)
+	}
+}
+
+func TestCallerCapEnforcedRefuses(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner", Hourly: 2}
+	g.Policy.EnforceCaps = true
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	refused := 0
+	for i := 0; i < 4; i++ {
+		now += 10
+		v := g.RoundTrip(req("GET", "/enforced?"+strconv.Itoa(i)), caller)
+		if v.StatusCode == 403 {
+			refused++
+		}
+		content(t, v)
+	}
+	if upstream != 2 || refused != 2 {
+		t.Fatal("upstream", upstream, "refused", refused)
+	}
+	if len(g.State.Calls["shadowcap:codex-A"]) != 0 {
+		t.Fatal("enforced refusal must not double-count as shadow")
+	}
+	if len(g.State.Calls["refused:codex-A"]) != 2 {
+		t.Fatal("refusals not stamped")
+	}
+}
+
+func TestCallerCapExemptNeverRefusedButStamped(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner", Hourly: 1, Exempt: true}
+	g.Policy.EnforceCaps = true
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	for i := 0; i < 3; i++ {
+		now += 10
+		v := g.RoundTrip(req("GET", "/exempt?"+strconv.Itoa(i)), caller)
+		if v.StatusCode != 200 {
+			t.Fatal("exempt caller refused")
+		}
+		content(t, v)
+	}
+	// over the cap twice, exempt: stamped both times so enforcement impact is visible
+	if n := len(g.State.Calls["shadowcap:codex-A"]); n != 2 {
+		t.Fatal("exempt shadow stamps", n)
+	}
+}
+
+func TestCallerCapHitsStayFree(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Policy.Classes["owner"] = Class{Identity: "owner", Hourly: 1}
+	g.Policy.EnforceCaps = true
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{"Etag": []string{`"x"`}}), nil
+	})
+	now += 10
+	content(t, g.RoundTrip(req("GET", "/cached"), caller)) // cap consumed: 1/1
+	now += 10
+	v := g.RoundTrip(req("GET", "/cached"), caller) // fresh hit, free despite the cap
+	if v.StatusCode != 200 || v.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("hit not served over cap")
+	}
+	content(t, v)
+	if len(g.State.Calls["shadowcap:codex-A"]) != 0 {
+		t.Fatal("a hit must never be cap-counted")
+	}
+}
+
+func TestHoursRotateAfter72h(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/old"), caller))
+	firstHour := now - (now % 3600)
+	if len(g.State.Hours) == 0 {
+		t.Fatal("no hour recorded")
+	}
+	now += 73 * 3600
+	content(t, g.RoundTrip(req("GET", "/new"), caller))
+	if _, ok := g.State.Hours["codex-A|"+strconv.FormatInt(firstHour, 10)]; ok {
+		t.Fatal("stale hour kept")
+	}
+	secondHour := now - (now % 3600)
+	if g.State.Hours["codex-A|"+strconv.FormatInt(secondHour, 10)] != 1 {
+		t.Fatal("current hour missing")
+	}
+}

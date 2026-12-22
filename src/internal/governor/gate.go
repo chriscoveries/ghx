@@ -18,17 +18,27 @@ import (
 
 type Class struct {
 	Identity string
+	// Hourly caps one caller's upstream-consuming calls per hour; 0 means
+	// uncapped. Cache hits never count against it: a caller over its cap can
+	// still read anything the shared cache holds.
+	Hourly int
+	// Exempt callers are never refused by the cap (recovery and merge
+	// authority). They are still shadow-counted.
+	Exempt bool
 }
 type Policy struct {
-	// Floor is the only refusal for reads: stop when GitHub reports fewer than
-	// this many calls remaining on the identity. There is no box or caller cap;
-	// Classes/Callers only choose the credential and attribute the call.
+	// Floor is the last line for reads: stop when GitHub reports fewer than
+	// this many calls remaining on the identity. Classes/Callers choose the
+	// credential, attribute the call and carry the per-caller hourly cap.
 	Floor     int
 	StatusTTL int64
 	Classes   map[string]Class
 	Tokens    map[string]string
 	Callers   map[string]Class
 	Floors    map[string]int
+	// EnforceCaps gives the caps teeth. While false the gate only counts
+	// what a cap would have refused, under "shadowcap:" per caller.
+	EnforceCaps bool
 }
 type Rate struct {
 	Remaining      int
@@ -36,8 +46,12 @@ type Rate struct {
 	Failures       int64
 }
 type State struct {
-	Rates     map[string]Rate
-	Calls     map[string][]int64
+	Rates map[string]Rate
+	Calls map[string][]int64
+	// Hours is the per-caller per-hour series of upstream-consuming calls,
+	// keyed "caller|<hour epoch>", rotated after 72 hours. It exists so caps
+	// can be sized from measurement instead of guesses.
+	Hours     map[string]int64
 	Counts    map[string]int64
 	NextWrite int64
 }
@@ -56,13 +70,56 @@ type Caller struct {
 	Revalidate       bool
 }
 type Gate struct {
-	Dir        string
-	Policy     Policy
-	State      State
-	Transport  http.RoundTripper
-	Now        func() time.Time
-	mu         sync.Mutex
-	Invalidate func()
+	Dir    string
+	Policy Policy
+	// PolicyUnknown lists policy.json fields the gate does not know, reported
+	// loudly at startup: unknown fields are silently inert, and an operator
+	// who wrote one believes in a protection that does not exist.
+	PolicyUnknown []string
+	State         State
+	Transport     http.RoundTripper
+	Now           func() time.Time
+	mu            sync.Mutex
+	Invalidate    func()
+}
+
+// UnknownPolicyFields reports the keys in raw that the Policy struct does not
+// know, as dotted paths. The comparison is a round trip: the decoded struct
+// is marshalled again and any original key missing from the re-marshall never
+// reached a field. Unknown keys are inert configuration — the operator who
+// wrote them believes in a protection the gate does not have.
+func UnknownPolicyFields(raw []byte, pol Policy) []string {
+	re, err := json.Marshal(pol)
+	if err != nil {
+		return nil
+	}
+	var original, roundtrip any
+	if json.Unmarshal(raw, &original) != nil || json.Unmarshal(re, &roundtrip) != nil {
+		return nil
+	}
+	out := []string{}
+	diffKeys(original, roundtrip, "", &out)
+	return out
+}
+
+func diffKeys(x, y any, path string, out *[]string) {
+	xm, ok := x.(map[string]any)
+	if !ok {
+		return
+	}
+	ym, _ := y.(map[string]any)
+	for k, v := range xm {
+		p := k
+		if path != "" {
+			p = path + "." + k
+		}
+		yv, exists := ym[k]
+		if !exists {
+			*out = append(*out, p)
+			continue
+		}
+		diffKeys(v, yv, p, out)
+	}
 }
 
 func New(dir string) (*Gate, error) {
@@ -76,9 +133,15 @@ func New(dir string) (*Gate, error) {
 			if err = json.Unmarshal(b, target); err != nil {
 				return nil, err
 			}
+			if name == "policy.json" {
+				g.PolicyUnknown = UnknownPolicyFields(b, g.Policy)
+			}
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
+	}
+	if g.State.Hours == nil {
+		g.State.Hours = map[string]int64{}
 	}
 	if g.Policy.Floor < 500 {
 		return nil, fmt.Errorf("floor must be >= 500")
@@ -156,8 +219,9 @@ func (g *Gate) HitRate() float64 {
 	return 0
 }
 
-// HourCalls reports the last hour's calls per caller. Attribution and
-// reporting only: no count here refuses a call.
+// HourCalls reports the last hour's calls per caller. The same window the
+// hourly cap is measured on; shadowcap: stamps are excluded so the report
+// reads as what the box spent, not what a cap would have refused.
 // prefixCalls is the same last-hour window for one stamped outcome per
 // caller: "hit:" reads answered from the shared cache, "304:" conditional
 // revalidations and "refused:" policy refusals. HourCalls is what the box
@@ -191,7 +255,8 @@ func (g *Gate) HourCalls() map[string]int64 {
 	after := g.Now().Unix() - 3600
 	for key, calls := range g.State.Calls {
 		if key == "box" || strings.HasPrefix(key, "read:") || strings.HasPrefix(key, "hit:") ||
-			strings.HasPrefix(key, "refused:") || strings.HasPrefix(key, "304:") || strings.HasPrefix(key, "chain:") {
+			strings.HasPrefix(key, "refused:") || strings.HasPrefix(key, "304:") || strings.HasPrefix(key, "chain:") ||
+			strings.HasPrefix(key, "shadowcap:") {
 			continue
 		}
 		var count int64
@@ -336,7 +401,6 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	// The gate is the one serialized cache for the whole box. An ordinary
 	// fresh hit consumes no caller/upstream budget. Explicit no-cache reads
 	// always revalidate and cannot use this path for authority decisions.
-	// Attribution only: the per-caller hour count is reported, never enforced.
 	caller := c.Lane
 	if caller == "" {
 		caller = c.Cwd
@@ -354,6 +418,21 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(bytes.NewReader(e.Body)), ContentLength: int64(len(e.Body))}
 	}
 	kept := g.keep(caller, now-3600)
+
+	// The cap restrains one caller before the shared budget is endangered;
+	// the floor stays the last line when the caps together exceed it. Only
+	// upstream-consuming calls count: the cache hit above already returned.
+	// A call the floor or a block refuses anyway is not cap-counted — it
+	// would not have consumed budget either way. In shadow mode the over-cap
+	// call is served and stamped, so caps can be sized from measurement
+	// before they have teeth; exempt callers are stamped but never refused.
+	if cls.Hourly > 0 && len(kept) >= cls.Hourly && !freeMeasurement && reason == "" {
+		if g.Policy.EnforceCaps && !cls.Exempt {
+			reason = fmt.Sprintf("caller hourly cap %d/h", cls.Hourly)
+		} else {
+			g.State.Calls["shadowcap:"+caller] = append(g.keep("shadowcap:"+caller, now-3600), now)
+		}
+	}
 
 	if reason != "" && !freeMeasurement {
 		g.State.Counts["refused"]++
@@ -389,6 +468,16 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	}
 	if !freeMeasurement {
 		g.State.Calls[caller] = append(kept, now)
+		hour := now - (now % 3600)
+		g.State.Hours[caller+"|"+strconv.FormatInt(hour, 10)]++
+	}
+	cutoffHour := now - (now % 3600) - 72*3600
+	for k := range g.State.Hours {
+		if i := strings.LastIndexByte(k, '|'); i >= 0 {
+			if h, err := strconv.ParseInt(k[i+1:], 10, 64); err == nil && h < cutoffHour {
+				delete(g.State.Hours, k)
+			}
+		}
 	}
 	for k, v := range g.State.Calls {
 		if strings.HasPrefix(k, "read:") && len(v) > 0 && v[len(v)-1] <= now-60 {
