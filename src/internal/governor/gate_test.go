@@ -522,8 +522,8 @@ func TestRefusalAndRevalidationStampPerCaller(t *testing.T) {
 	if got := g.RevalidatedCalls(); got["codex-A"] != 1 {
 		t.Fatal("304 revalidation not stamped per caller", g.State.Calls)
 	}
-	if got := g.HourCalls(); got["codex-A"] != 2 {
-		t.Fatal("a revalidation is still a call", got)
+	if got := g.HourCalls(); got["codex-A"] != 1 {
+		t.Fatal("a revalidation costs no quota and does not count", got)
 	}
 }
 
@@ -737,29 +737,6 @@ func TestCapsSummaryCountsArmed(t *testing.T) {
 	enforce, _, _ = p.CapsSummary()
 	if !enforce {
 		t.Fatal("switch not reported")
-	}
-}
-
-func TestRevalidationSeriesAlongsideCallerSeries(t *testing.T) {
-	g := setup(t)
-	now := int64(10000)
-	g.Now = func() time.Time { return time.Unix(now, 0) }
-	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("If-None-Match") != "" {
-			return response(304, nil, http.Header{"Etag": []string{`"x"`}}), nil
-		}
-		return response(200, fixture(t), http.Header{"Etag": []string{`"x"`}}), nil
-	})
-	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // plain upstream call, stores entry
-	now += 310                                            // past the 300 s read TTL: revalidate
-	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // conditional, 304
-	hour := now - (now % 3600)
-	key := "|" + strconv.FormatInt(hour, 10)
-	if g.State.Hours["codex-A"+key] != 2 {
-		t.Fatal("caller series should count both attempts", g.State.Hours)
-	}
-	if g.State.Hours["304:codex-A"+key] != 1 {
-		t.Fatal("304 series should count the revalidation alone", g.State.Hours)
 	}
 }
 

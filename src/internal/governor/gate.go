@@ -290,9 +290,11 @@ func (g *Gate) HitRate() float64 {
 	return 0
 }
 
-// HourCalls reports the last hour's calls per caller. The same window the
-// hourly cap is measured on; shadowcap: stamps are excluded so the report
-// reads as what the box spent, not what a cap would have refused.
+// HourCalls reports the last hour's calls per caller: what cost quota. A
+// revalidation that comes back 304 costs none and is uncounted — the 304:
+// series beside it carries those. The same window the hourly cap is measured
+// on; shadowcap: stamps are excluded so the report reads as what the box
+// spent, not what a cap would have refused.
 // prefixCalls is the same last-hour window for one stamped outcome per
 // caller: "hit:" reads answered from the shared cache, "304:" conditional
 // revalidations and "refused:" policy refusals. HourCalls is what the box
