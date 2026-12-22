@@ -695,3 +695,70 @@ func TestHoursRotateAfter72h(t *testing.T) {
 		t.Fatal("current hour missing")
 	}
 }
+
+func TestLoadPolicyWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	raw := `{"Floor":500,"Classes":{"owner":{"Identity":"owner","Hourly":150}}}`
+	if err := os.WriteFile(filepath.Join(dir, "policy.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(dir, "*"))
+	pol, unknown, err := LoadPolicy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unknown) != 0 || pol.Classes["owner"].Hourly != 150 {
+		t.Fatal("load wrong", unknown, pol.Classes["owner"].Hourly)
+	}
+	after, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(before) != len(after) {
+		t.Fatal("LoadPolicy wrote to the directory", before, after)
+	}
+	// a missing directory is not created either
+	missing := filepath.Join(dir, "no-such-place")
+	if _, _, err := LoadPolicy(missing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatal("LoadPolicy created a directory")
+	}
+}
+
+func TestCapsSummaryCountsArmed(t *testing.T) {
+	p := Policy{
+		Classes: map[string]Class{"owner": {Identity: "owner", Hourly: 150}, "machine": {Identity: "machine"}},
+		Callers: map[string]Class{"lane-a": {Identity: "owner", Hourly: 60}, "lane-b": {Identity: "owner"}},
+	}
+	enforce, callers, classes := p.CapsSummary()
+	if enforce || callers != 1 || classes != 1 {
+		t.Fatal(enforce, callers, classes)
+	}
+	p.EnforceCaps = true
+	enforce, _, _ = p.CapsSummary()
+	if !enforce {
+		t.Fatal("switch not reported")
+	}
+}
+
+func TestRevalidationSeriesAlongsideCallerSeries(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("If-None-Match") != "" {
+			return response(304, nil, http.Header{"Etag": []string{`"x"`}}), nil
+		}
+		return response(200, fixture(t), http.Header{"Etag": []string{`"x"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // plain upstream call, stores entry
+	now += 310                                            // past the 300 s read TTL: revalidate
+	content(t, g.RoundTrip(req("GET", "/reval"), caller)) // conditional, 304
+	hour := now - (now % 3600)
+	key := "|" + strconv.FormatInt(hour, 10)
+	if g.State.Hours["codex-A"+key] != 2 {
+		t.Fatal("caller series should count both attempts", g.State.Hours)
+	}
+	if g.State.Hours["304:codex-A"+key] != 1 {
+		t.Fatal("304 series should count the revalidation alone", g.State.Hours)
+	}
+}

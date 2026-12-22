@@ -122,23 +122,58 @@ func diffKeys(x, y any, path string, out *[]string) {
 	}
 }
 
+// LoadPolicy reads the policy file of dir over the defaults and reports the
+// fields the gate does not know. It is the check command's whole input: it
+// only reads, so running it against a live state directory changes nothing.
+func LoadPolicy(dir string) (Policy, []string, error) {
+	pol := Policy{Floor: 500, StatusTTL: 120, Classes: map[string]Class{"owner": {Identity: "owner"}, "automation": {Identity: "owner"}}, Tokens: map[string]string{}}
+	b, err := os.ReadFile(filepath.Join(dir, "policy.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return pol, nil, nil
+		}
+		return pol, nil, err
+	}
+	if err := json.Unmarshal(b, &pol); err != nil {
+		return pol, nil, err
+	}
+	return pol, UnknownPolicyFields(b, pol), nil
+}
+
+// CapsSummary reports the enforcement switch and how many caller overrides
+// and classes carry an hourly cap, for the startup line: what is armed must
+// never be something an operator has to guess.
+func (p Policy) CapsSummary() (enforce bool, callers, classes int) {
+	for _, c := range p.Callers {
+		if c.Hourly > 0 {
+			callers++
+		}
+	}
+	for _, c := range p.Classes {
+		if c.Hourly > 0 {
+			classes++
+		}
+	}
+	return p.EnforceCaps, callers, classes
+}
+
 func New(dir string) (*Gate, error) {
-	g := &Gate{Dir: dir, Policy: Policy{Floor: 500, StatusTTL: 120, Classes: map[string]Class{"owner": {Identity: "owner"}, "automation": {Identity: "owner"}}, Tokens: map[string]string{}}, State: State{Rates: map[string]Rate{}, Calls: map[string][]int64{}, Counts: map[string]int64{}}, Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}, Now: time.Now}
+	g := &Gate{Dir: dir, State: State{Rates: map[string]Rate{}, Calls: map[string][]int64{}, Counts: map[string]int64{}}, Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}, Now: time.Now}
 	if err := os.MkdirAll(filepath.Join(dir, "rest"), 0700); err != nil {
 		return nil, err
 	}
-	for name, target := range map[string]any{"policy.json": &g.Policy, "state.json": &g.State} {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err == nil {
-			if err = json.Unmarshal(b, target); err != nil {
-				return nil, err
-			}
-			if name == "policy.json" {
-				g.PolicyUnknown = UnknownPolicyFields(b, g.Policy)
-			}
-		} else if !os.IsNotExist(err) {
+	pol, unknown, err := LoadPolicy(dir)
+	if err != nil {
+		return nil, err
+	}
+	g.Policy = pol
+	g.PolicyUnknown = unknown
+	if b, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil {
+		if err = json.Unmarshal(b, &g.State); err != nil {
 			return nil, err
 		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if g.State.Hours == nil {
 		g.State.Hours = map[string]int64{}
@@ -580,7 +615,12 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		g.State.Calls["304:"+caller] = append(g.keep("304:"+caller, now-3600), now)
 		// A revalidation is a call: it leaves the box and spends a GitHub
 		// request even though 304 costs no quota. Keeping the stamp is what
-		// makes hour_calls a call count rather than a quota count.
+		// makes hour_calls a call count rather than a quota count. The hour
+		// series keeps it separately under the same key form: the caller
+		// series counts every upstream attempt, the 304: series the
+		// revalidations among them, and which of the two a cap should
+		// measure is decided from the table they produce.
+		g.State.Hours["304:"+caller+"|"+strconv.FormatInt(now-(now%3600), 10)]++
 		resp = &http.Response{StatusCode: 200, Header: e.Header.Clone(), Body: io.NopCloser(bytes.NewReader(e.Body)), ContentLength: int64(len(e.Body))}
 	}
 	// D1: the block gates FUTURE requests; the fresh response just received is
