@@ -164,3 +164,38 @@ func TestLifetimeTTLDefaults(t *testing.T) {
 		t.Fatalf("ImmutableTTL=%v UpImmutableTTL=%v SettledTTL=%v", cfg.ImmutableTTL, cfg.UpImmutableTTL, cfg.SettledTTL)
 	}
 }
+
+func TestLoadGHXTTLDurationParsing(t *testing.T) {
+	defaultTTL := DefaultConfig().TTL
+	for _, tt := range []struct {
+		name string
+		val  string
+		want time.Duration
+	}{
+		{name: "minutes duration", val: "10m", want: 10 * time.Minute},
+		{name: "compound hour-minute duration", val: "1h15m", want: 75 * time.Minute},
+		{name: "seconds duration", val: "30s", want: 30 * time.Second},
+		{name: "milliseconds duration", val: "500ms", want: 500 * time.Millisecond},
+		{name: "bare integer seconds", val: "45", want: 45 * time.Second},
+		{name: "bare fractional seconds", val: "1.5", want: 1500 * time.Millisecond},
+		{name: "whitespace around duration", val: " 10m ", want: 10 * time.Minute},
+		{name: "invalid truncated unit u", val: "10u", want: defaultTTL},
+		{name: "invalid truncated unit n", val: "10n", want: defaultTTL},
+		{name: "invalid non-numeric", val: "not-a-ttl", want: defaultTTL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("LOCALAPPDATA", home)
+			t.Setenv("GHX_TTL", tt.val)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error: %v", err)
+			}
+			if cfg.TTL != tt.want {
+				t.Fatalf("GHX_TTL=%q: TTL = %v, want %v", tt.val, cfg.TTL, tt.want)
+			}
+		})
+	}
+}
