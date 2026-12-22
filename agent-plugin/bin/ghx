@@ -20,6 +20,27 @@ if "$PLUGIN_ROOT/scripts/install.sh" "$BIN_DIR" >&2; then
   fi
 fi
 
-# Fallback: run gh directly (ghx is a drop-in replacement)
+find_real_gh() {
+  local IFS=':'
+  local dir candidate resolved
+  for dir in ${PATH:-}; do
+    [ -n "$dir" ] || dir="."
+    candidate="$dir/gh"
+    if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+      resolved="$(cd "$(dirname "$candidate")" 2>/dev/null && pwd)/gh" || continue
+      [ "$resolved" = "$SCRIPT_DIR/gh" ] && continue
+      grep -q "ghx-shim" "$candidate" 2>/dev/null && continue
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Fallback: run real system gh directly (skip plugin wrapper and ghx shims)
 echo "ghxd plugin: could not install ghx, falling back to gh" >&2
-exec gh "$@"
+if REAL_GH="$(find_real_gh)"; then
+  exec "$REAL_GH" "$@"
+fi
+echo "ghxd plugin: no real gh binary found on PATH" >&2
+exit 1
