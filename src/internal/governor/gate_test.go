@@ -926,3 +926,31 @@ func TestChainLogRatedOnceAMinute(t *testing.T) {
 		t.Fatal("the chain prints again after a minute")
 	}
 }
+
+func TestRevalidationDoesNotCountAgainstCaller(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("If-None-Match") != "" {
+			return response(304, nil, http.Header{"Etag": []string{`"p"`}}), nil
+		}
+		return response(200, fixture(t), http.Header{"Etag": []string{`"p"`}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/watched-object"), caller)) // stored
+	now += 400                                                     // past the shared window
+	content(t, g.RoundTrip(req("GET", "/watched-object"), caller)) // revalidates, 304
+	if len(g.State.Calls["codex-A"]) != 1 {
+		t.Fatal("the 304 still counts against the caller", g.State.Calls["codex-A"])
+	}
+	if len(g.State.Calls["304:codex-A"]) != 1 {
+		t.Fatal("the revalidation is missing from its own column")
+	}
+	hour := int64(10000) - (10000 % 3600)
+	if g.State.Hours["codex-A|"+strconv.FormatInt(hour, 10)] != 1 {
+		t.Fatal("the hour series still counts the 304")
+	}
+	if g.State.Hours["304:codex-A|"+strconv.FormatInt(hour, 10)] != 1 {
+		t.Fatal("the 304 hour column is missing")
+	}
+}

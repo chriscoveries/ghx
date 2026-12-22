@@ -672,14 +672,21 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		}
 		g.State.Counts["304"]++
 		g.State.Calls["304:"+caller] = append(g.keep("304:"+caller, now-3600), now)
-		// A revalidation is a call: it leaves the box and spends a GitHub
-		// request even though 304 costs no quota. Keeping the stamp is what
-		// makes hour_calls a call count rather than a quota count. The hour
-		// series keeps it separately under the same key form: the caller
-		// series counts every upstream attempt, the 304: series the
-		// revalidations among them, and which of the two a cap should
-		// measure is decided from the table they produce.
 		g.State.Hours["304:"+caller+"|"+strconv.FormatInt(now-(now%3600), 10)]++
+		// A revalidation leaves the box but costs no quota, and it does not
+		// count against the caller: the cap measures the rest, the 304: series
+		// is the table's own column for them. The stamp added before the
+		// upstream call is the last one of the series — RoundTrip is
+		// serialized — so it is the one removed here.
+		if !freeMeasurement {
+			if series := g.State.Calls[caller]; len(series) > 0 && series[len(series)-1] == now {
+				g.State.Calls[caller] = series[:len(series)-1]
+			}
+			hourKey := caller + "|" + strconv.FormatInt(now-(now%3600), 10)
+			if g.State.Hours[hourKey] > 0 {
+				g.State.Hours[hourKey]--
+			}
+		}
 		resp = &http.Response{StatusCode: 200, Header: e.Header.Clone(), Body: io.NopCloser(bytes.NewReader(e.Body)), ContentLength: int64(len(e.Body))}
 	}
 	// D1: the block gates FUTURE requests; the fresh response just received is
