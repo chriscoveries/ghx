@@ -1,0 +1,11 @@
+{
+  "endpoint": "GET /repos/chriscoveries/ghx (headers only, no body retained)",
+  "utc": "2026-12-23T00:21:29Z",
+  "via": "curl direct to api.github.com without any Authorization header \u2014 the anonymous 60-per-hour budget; never through the gate",
+  "login": "none \u2014 anonymous by construction",
+  "tokens_or_jit_material": "none",
+  "note": "x-ratelimit-limit 60 is the anonymous-budget signature; no logged-in core budget is sized 60",
+  "files": {
+    "anon-core-reply.headers.txt": "2f9a7b811c77e424a2525a176d1574c44c1a0505ef7951bf62bd1b30c8d57f2c"
+  }
+}
