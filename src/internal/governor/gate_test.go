@@ -1328,11 +1328,14 @@ func TestWriteReadsNoEntryFiles(t *testing.T) {
 	if len(after) != len(before) {
 		t.Fatalf("the write touched entry files: %d before, %d after", len(before), len(after))
 	}
+	// locked.json cannot be read back while it is unreadable — restore its
+	// mode first; what matters is that the write left it in place, content
+	// and all.
+	os.Chmod(filepath.Join(rest, "locked.json"), 0600)
 	for name, data := range garbage {
 		got, err := os.ReadFile(filepath.Join(rest, name))
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("garbage file %s changed by the write", name)
 		}
 	}
-	os.Chmod(filepath.Join(rest, "locked.json"), 0600)
 }
