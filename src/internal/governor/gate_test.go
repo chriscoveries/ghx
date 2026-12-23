@@ -1117,6 +1117,9 @@ func TestWriteMarksRecheckRevalidates(t *testing.T) {
 	sawConditional := ""
 	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
 		sawConditional = r.Header.Get("If-None-Match")
+		if r.Method != "GET" {
+			return response(200, body, h200), nil
+		}
 		return response(304, nil, h304), nil
 	})
 	v := g.RoundTrip(req("GET", read), caller)
