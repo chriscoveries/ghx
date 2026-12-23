@@ -1,0 +1,11 @@
+{
+  "endpoint": "GET /repos/chriscoveries/ghx with If-None-Match (headers only, no body in a 304)",
+  "utc": "2026-12-23T08:30:28Z",
+  "via": "curl direct to api.github.com without any Authorization header \u2014 the anonymous 60-per-hour budget; never through the gate",
+  "login": "none \u2014 anonymous by construction",
+  "tokens_or_jit_material": "none",
+  "note": "a real conditional reply: HTTP/2 304, no content-length, no body. The If-None-Match carried the etag of a same-second 200 read of the same endpoint, so this is the unchanged-answer shape a revalidation after a write must produce.",
+  "files": {
+    "anon-core-304.headers.txt": "2e9673410e17a814b13f2dce161d13aea95cb64d5395694aacd88594ab96fdf9"
+  }
+}

@@ -71,6 +71,11 @@ type State struct {
 	Hours     map[string]int64
 	Counts    map[string]int64
 	NextWrite int64
+	// WriteMarks is the write-invalidation clock: key "" is the global mark
+	// of a write that names no repo, key "/repos/OWNER/NAME" the mark of a
+	// repo-scoped write. An entry stored at or before its mark is kept for
+	// its validator but is never served without going upstream again.
+	WriteMarks map[string]int64
 }
 type Entry struct {
 	At     int64
@@ -213,6 +218,9 @@ func New(dir string) (*Gate, error) {
 	}
 	if g.State.Hours == nil {
 		g.State.Hours = map[string]int64{}
+	}
+	if g.State.WriteMarks == nil {
+		g.State.WriteMarks = map[string]int64{}
 	}
 	if g.Policy.Floor < 500 {
 		return nil, fmt.Errorf("floor must be >= 500")
@@ -447,12 +455,27 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 			json.Unmarshal(b, &e)
 		}
 	}
+	// A write marks its time instead of wiping entries that carry a validator.
+	// An entry stored at or before its mark is a recheck entry: never fresh,
+	// never a stale fallback, but its ETag or Last-Modified still goes out, so
+	// the revalidation is live and a 304 costs nothing.
+	recheck := false
+	if e.At > 0 {
+		mark := g.State.WriteMarks[""]
+		if scope := repoScope(e.URL); scope != "" && g.State.WriteMarks[scope] > mark {
+			mark = g.State.WriteMarks[scope]
+		}
+		recheck = mark > 0 && e.At <= mark
+	}
 	stale := func(reason string) *http.Response {
 		// An explicit revalidation is a promise that the answer is current. A
 		// stale body carries its marker in a response header a CLI does not
 		// print (gh snapshot prints JSON only), so serving stale here would hand
 		// an authority caller an old approval it cannot detect. Fail instead.
 		if c.Revalidate {
+			return nil
+		}
+		if recheck {
 			return nil
 		}
 		limit := int64(3600)
@@ -506,7 +529,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	if patient {
 		ttl = cls.MaxAge
 	}
-	if reason == "" && cacheable && freshEntry(r, e, now, ttl, patient) {
+	if reason == "" && cacheable && !recheck && freshEntry(r, e, now, ttl, patient) {
 		g.State.Counts["hit"]++
 		// A hit costs the box nothing, but it is still this caller being served:
 		// without this stamp the report cannot tell a lane that reads once from
@@ -555,14 +578,14 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	}
 	if !read {
 		// A write invalidates what it can have changed. A repo-scoped write
-		// drops only that repo's reads: check-runs and run lists for other
+		// marks only that repo's reads: check-runs and run lists for other
 		// repos are untouched by it, and wiping them turns every watching lane
 		// into a revalidation. Anything else (GraphQL mutations, /user,
-		// /orgs, /notifications) can affect reads we cannot name, so it still
-		// clears the cache.
+		// /orgs, /notifications) can affect reads we cannot name, so its mark
+		// is the global one.
 		scope := repoScope(r.URL.Path)
-		g.clearREST(scope)
-		defer g.clearREST(scope)
+		g.markWrite(scope, now)
+		defer func() { g.markWrite(scope, g.Now().Unix()) }()
 		if wait := time.Duration(g.State.NextWrite - g.Now().UnixNano()); wait > 0 {
 			time.Sleep(wait)
 		}
@@ -774,19 +797,35 @@ func repoScope(path string) string {
 	return ""
 }
 
-func (g *Gate) clearREST(scope string) {
+// markWrite records a write's time — under its repo scope, or under the
+// global key when the write names no repo — and deletes the entries the write
+// can have changed that carry no validator: without an ETag or Last-Modified
+// there is nothing to revalidate with, so they are removed as before. Entries
+// with a validator stay and are covered by the mark instead. Entries whose
+// scope cannot be read still die on every write, the conservative reading of
+// an unknown scope.
+func (g *Gate) markWrite(scope string, now int64) {
+	if g.State.WriteMarks == nil {
+		g.State.WriteMarks = map[string]int64{}
+	}
+	if g.State.WriteMarks[scope] < now {
+		g.State.WriteMarks[scope] = now
+	}
 	files, _ := filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
 	for _, p := range files {
-		if scope == "" {
-			os.Remove(p)
-			continue
-		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue
 		}
 		var e Entry
-		if json.Unmarshal(b, &e) != nil || e.URL == "" || strings.HasPrefix(e.URL, scope) {
+		if json.Unmarshal(b, &e) != nil || e.URL == "" {
+			os.Remove(p)
+			continue
+		}
+		if scope != "" && !strings.HasPrefix(e.URL, scope) {
+			continue
+		}
+		if e.Header.Get("ETag") == "" && e.Header.Get("Last-Modified") == "" {
 			os.Remove(p)
 		}
 	}
