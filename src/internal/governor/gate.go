@@ -470,6 +470,12 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		return nil
 	}
 	floor := g.floor(category)
+	// The floor of a few hundred protects a budget of thousands. The
+	// anonymous budget is 60, so measured against it every read would be
+	// refused: for the anonymous namespace only exhaustion or a block refuses.
+	if budgetNS == "anonymous" {
+		floor = 1
+	}
 	reason := ""
 	// /rate_limit is free measurement: never budgeted, refused or upstream-counted.
 	freeMeasurement := r.URL.Path == "/rate_limit"
