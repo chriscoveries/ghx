@@ -1173,9 +1173,12 @@ func TestWriteMarksRecheckRevalidates(t *testing.T) {
 	content(t, v)
 }
 
-// Entries without a validator — every GraphQL read — are deleted by a write as
-// before, and a repo-scoped write leaves the other repos' entries fresh.
-func TestWriteMarksGraphQLDeletedAndRepoIsolated(t *testing.T) {
+// Entries without a validator — every GraphQL read — are covered by the
+// write's mark just the same: they are never fresh and never a fallback, so
+// the next read goes upstream as a plain read. Nothing is deleted; the store
+// limits clear what ages out. And a repo-scoped write leaves the other
+// repos' entries fresh.
+func TestWriteMarksGraphQLRecheckAndRepoIsolated(t *testing.T) {
 	g := setup(t)
 	now := int64(10000)
 	g.Now = func() time.Time { return time.Unix(now, 0) }
@@ -1202,16 +1205,55 @@ func TestWriteMarksGraphQLDeletedAndRepoIsolated(t *testing.T) {
 		t.Fatal("seed entries missing", len(files))
 	}
 
-	// A GraphQL mutation names no repo: the GraphQL entry is gone, the
-	// validator-carrying REST entries survive as recheck entries.
+	// A GraphQL mutation names no repo: nothing is deleted, the GraphQL entry
+	// and both REST entries stay on disk as recheck entries.
 	now += 10
 	mut := req("POST", "/graphql")
 	mut.Body = io.NopCloser(strings.NewReader(`{"query":"mutation Write {x}"}`))
 	content(t, g.RoundTrip(mut, caller))
 	files, _ = filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
-	if len(files) != 2 {
-		t.Fatal("mutation did not delete the validator-less GraphQL entry", len(files))
+	if len(files) != 3 {
+		t.Fatal("mutation deleted entries", len(files))
 	}
+
+	// The next GraphQL read goes upstream — a plain read, since the entry
+	// carries no validator for a conditional — and gets the new answer.
+	now += 10
+	after := []byte(`{"data":{"viewer":{"login":"after-write"}}}`)
+	sawGraphQL := false
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/graphql" {
+			sawGraphQL = true
+			return response(200, after, http.Header{}), nil
+		}
+		return response(304, nil, captureHeaders(t, "anon-core-304.headers.txt")), nil
+	})
+	gr2 := req("POST", "/graphql")
+	gr2.Body = io.NopCloser(strings.NewReader(`{"query":"query {viewer{login}}"}`))
+	v := g.RoundTrip(gr2, caller)
+	if !sawGraphQL {
+		t.Fatal("GraphQL read after the mutation did not go upstream")
+	}
+	if !bytes.Equal(content(t, v), after) {
+		t.Fatal("GraphQL read after the mutation did not get the new answer")
+	}
+
+	// Below the floor the old GraphQL answer is not served either: the
+	// refusal stands alone.
+	now += 10
+	mut2 := req("POST", "/graphql")
+	mut2.Body = io.NopCloser(strings.NewReader(`{"query":"mutation Write {x}"}`))
+	content(t, g.RoundTrip(mut2, caller))
+	now += 10
+	g.State.Rates["owner/graphql"] = Rate{Remaining: 100, Reset: now + 3600}
+	gr3 := req("POST", "/graphql")
+	gr3.Body = io.NopCloser(strings.NewReader(`{"query":"query {viewer{login}}"}`))
+	v = g.RoundTrip(gr3, caller)
+	if v.StatusCode != 403 {
+		t.Fatalf("floor-refused GraphQL read served the pre-write answer: %d", v.StatusCode)
+	}
+	content(t, v)
+	delete(g.State.Rates, "owner/graphql")
 
 	// The mutation's global mark covers both repos — correctly, an unscoped
 	// write can have changed anything — so both revalidate once, and their
@@ -1237,7 +1279,7 @@ func TestWriteMarksGraphQLDeletedAndRepoIsolated(t *testing.T) {
 	content(t, g.RoundTrip(req("POST", "/repos/o/a/issues"), caller))
 	now += 10
 	before := upstream
-	v := g.RoundTrip(req("GET", "/repos/o/b/pulls/1"), caller)
+	v = g.RoundTrip(req("GET", "/repos/o/b/pulls/1"), caller)
 	if v.Header.Get("X-Ghgate-Cache") != "hit" {
 		t.Fatal("repo b read after a write in repo a was not served fresh")
 	}
@@ -1250,4 +1292,47 @@ func TestWriteMarksGraphQLDeletedAndRepoIsolated(t *testing.T) {
 		t.Fatal("repo a read after its repo's write did not revalidate", upstream)
 	}
 	content(t, v)
+}
+
+// A write reads no entry file and deletes none: the mark alone invalidates.
+// Garbage in the store — an unreadable file, an unparseable one, an entry
+// without a validator — must still be there afterwards, byte for byte.
+func TestWriteReadsNoEntryFiles(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), h200), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/pulls/1"), caller))
+
+	rest := filepath.Join(g.Dir, "rest")
+	garbage := map[string][]byte{
+		"unparseable.json": []byte(`{not json`),
+		"locked.json":      []byte(`{not json either`),
+	}
+	for name, data := range garbage {
+		p := filepath.Join(rest, name)
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(rest, "locked.json"), 0000); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(rest, "*.json"))
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/r/issues"), caller))
+	after, _ := filepath.Glob(filepath.Join(rest, "*.json"))
+	if len(after) != len(before) {
+		t.Fatalf("the write touched entry files: %d before, %d after", len(before), len(after))
+	}
+	for name, data := range garbage {
+		got, err := os.ReadFile(filepath.Join(rest, name))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("garbage file %s changed by the write", name)
+		}
+	}
+	os.Chmod(filepath.Join(rest, "locked.json"), 0600)
 }

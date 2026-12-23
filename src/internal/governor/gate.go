@@ -465,7 +465,10 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		if scope := repoScope(e.URL); scope != "" && g.State.WriteMarks[scope] > mark {
 			mark = g.State.WriteMarks[scope]
 		}
-		recheck = mark > 0 && e.At <= mark
+		// An entry without a URL cannot be scoped to anything, so no write
+		// mark can ever be known to cover it — the conservative reading is
+		// that every write does, and it revalidates every time.
+		recheck = e.URL == "" || (mark > 0 && e.At <= mark)
 	}
 	stale := func(reason string) *http.Response {
 		// An explicit revalidation is a promise that the answer is current. A
@@ -798,36 +801,21 @@ func repoScope(path string) string {
 }
 
 // markWrite records a write's time — under its repo scope, or under the
-// global key when the write names no repo — and deletes the entries the write
-// can have changed that carry no validator: without an ETag or Last-Modified
-// there is nothing to revalidate with, so they are removed as before. Entries
-// with a validator stay and are covered by the mark instead. Entries whose
-// scope cannot be read still die on every write, the conservative reading of
-// an unknown scope.
+// global key when the write names no repo — and nothing else. The store can
+// hold thousands of entries, so opening or deleting files here would stop
+// every other call for the length of a full scan, twice per write, under the
+// gate's lock. The mark alone covers what the write can have changed: an
+// entry stored at or before it is a recheck entry, never fresh and never a
+// stale fallback, whether or not it carries a validator. Without a validator
+// the revalidation is a plain read; with one it is a conditional request and
+// a 304 costs nothing. Entries too old to matter are cleared by the store
+// limits as before.
 func (g *Gate) markWrite(scope string, now int64) {
 	if g.State.WriteMarks == nil {
 		g.State.WriteMarks = map[string]int64{}
 	}
 	if g.State.WriteMarks[scope] < now {
 		g.State.WriteMarks[scope] = now
-	}
-	files, _ := filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
-	for _, p := range files {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var e Entry
-		if json.Unmarshal(b, &e) != nil || e.URL == "" {
-			os.Remove(p)
-			continue
-		}
-		if scope != "" && !strings.HasPrefix(e.URL, scope) {
-			continue
-		}
-		if e.Header.Get("ETag") == "" && e.Header.Get("Last-Modified") == "" {
-			os.Remove(p)
-		}
 	}
 }
 
