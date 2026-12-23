@@ -92,9 +92,12 @@ func TestETag304AndWrites(t *testing.T) {
 	if calls != 4 {
 		t.Fatal("write cached")
 	}
+	// The entry carries an ETag, so the write marks it for recheck instead of
+	// deleting it: the file survives, but no answer comes from it without
+	// going upstream again (covered in TestWriteMarksRecheckRevalidates).
 	files, _ := filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
-	if len(files) != 0 {
-		t.Fatal("write didn't invalidate REST entries")
+	if len(files) != 1 {
+		t.Fatal("write deleted a validator-carrying entry", len(files))
 	}
 }
 func TestFloorStaleAndPersistent403(t *testing.T) {
@@ -284,10 +287,18 @@ func TestRESTCacheBoundAndAmbiguousWriteInvalidation(t *testing.T) {
 	}
 	g.Transport = transport(func(r *http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
 	content(t, g.RoundTrip(req("POST", "/write"), caller))
+	// The entries carry ETags: the ambiguous write marks every one of them for
+	// recheck instead of deleting them. With upstream down the mark bites the
+	// other way — no pre-write answer may be served as stale fallback.
 	files, _ = filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
-	if len(files) != 0 {
-		t.Fatal("ambiguous write retained stale state")
+	if len(files) != 128 {
+		t.Fatal("ambiguous write deleted validator-carrying entries", len(files))
 	}
+	v := g.RoundTrip(req("GET", "/x?99"), caller)
+	if v.StatusCode != 503 {
+		t.Fatal("pre-write entry served as stale fallback after the write", v.StatusCode)
+	}
+	content(t, v)
 }
 
 func TestRepeatedGraphQLReadAndRemainingZero(t *testing.T) {
@@ -961,6 +972,28 @@ func anonReq(method, path string) *http.Request {
 	return r
 }
 
+// captureHeaders reads a real captured reply (headers only, curl direct without
+// a login — testdata/anon-core-*) into an http.Header, every header included.
+func captureHeaders(t *testing.T, name string) http.Header {
+	t.Helper()
+	b, err := os.ReadFile("../../../testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := http.Header{}
+	for i, line := range strings.Split(string(b), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			if i == 0 && !strings.HasPrefix(line, "HTTP/") {
+				t.Fatal("capture lost its status line")
+			}
+			continue
+		}
+		h.Set(key, strings.TrimSpace(strings.TrimRight(value, "\r")))
+	}
+	return h
+}
+
 func TestAnonymousReplyNeverTouchesOwnerBudget(t *testing.T) {
 	g := setup(t)
 	b := fixture(t)
@@ -1045,4 +1078,264 @@ func TestAnonymousFloorIsExhaustionOnly(t *testing.T) {
 		t.Fatalf("exhausted anonymous read not refused: %d", r.StatusCode)
 	}
 	content(t, r)
+}
+
+// A write no longer wipes validator-carrying reads: it marks its time, the
+// next read revalidates with the entry's own ETag, and an unchanged answer is
+// a free 304. Replies are the real captured anonymous ones (testdata/anon-core-*,
+// headers only, curl direct without a login).
+func TestWriteMarksRecheckRevalidates(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	body := fixture(t)
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	h304 := captureHeaders(t, "anon-core-304.headers.txt")
+	etag := h200.Get("Etag")
+	if etag == "" {
+		t.Fatal("200 capture lost its validator")
+	}
+	read := "/repos/o/r/pulls/479"
+
+	// The plain read is stored with the real captured validators.
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, body, h200), nil
+	})
+	content(t, g.RoundTrip(req("GET", read), caller))
+
+	// A write in the same repo marks its time; the entry file survives.
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/r/issues"), caller))
+	files, _ := filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
+	if len(files) != 1 {
+		t.Fatal("write deleted a validator-carrying entry", len(files))
+	}
+
+	// The next read asks GitHub with the entry's own ETag; the unchanged
+	// answer is the real captured 304, costs no quota and restores the body.
+	now += 10
+	sawConditional := ""
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		sawConditional = r.Header.Get("If-None-Match")
+		if r.Method != "GET" {
+			return response(200, body, h200), nil
+		}
+		return response(304, nil, h304), nil
+	})
+	v := g.RoundTrip(req("GET", read), caller)
+	if sawConditional != etag {
+		t.Fatalf("recheck read went out without the entry validator: %q", sawConditional)
+	}
+	if v.StatusCode != 200 || !bytes.Equal(content(t, v), body) {
+		t.Fatal("304 after the write failed to restore the stored body")
+	}
+	if g.State.Counts["304"] != 1 {
+		t.Fatal("the 304 was not counted as a free revalidation", g.State.Counts)
+	}
+
+	// After the revalidation the entry is current again: the next read is a hit.
+	now += 10
+	v = g.RoundTrip(req("GET", read), caller)
+	if v.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("revalidated entry did not turn fresh again")
+	}
+	content(t, v)
+
+	// A changed answer after a write replaces the old one.
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/r/issues"), caller))
+	now += 10
+	changed := []byte(`{"changed":true}`)
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, changed, h200), nil
+	})
+	v = g.RoundTrip(req("GET", read), caller)
+	if !bytes.Equal(content(t, v), changed) {
+		t.Fatal("changed answer after write did not replace the old one")
+	}
+	now += 5
+	v = g.RoundTrip(req("GET", read), caller)
+	if !bytes.Equal(content(t, v), changed) {
+		t.Fatal("stored entry was not replaced by the changed answer")
+	}
+	content(t, v)
+
+	// Below the floor no answer from before the write is served: the refusal
+	// stands alone instead of falling back to the marked entry.
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/r/issues"), caller))
+	now += 10
+	g.State.Rates["owner/core"] = Rate{Remaining: 100, Reset: now + 3600}
+	v = g.RoundTrip(req("GET", read), caller)
+	if v.StatusCode != 403 {
+		t.Fatalf("floor-refused read after write served the pre-write entry: %d", v.StatusCode)
+	}
+	content(t, v)
+}
+
+// Entries without a validator — every GraphQL read — are covered by the
+// write's mark just the same: they are never fresh and never a fallback, so
+// the next read goes upstream as a plain read. Nothing is deleted; the store
+// limits clear what ages out. And a repo-scoped write leaves the other
+// repos' entries fresh.
+func TestWriteMarksGraphQLRecheckAndRepoIsolated(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	body := fixture(t)
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, body, h200), nil
+	})
+
+	// A cached GraphQL read (its reply carries no validator).
+	gr := req("POST", "/graphql")
+	gr.Body = io.NopCloser(strings.NewReader(`{"query":"query {viewer{login}}"}`))
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/graphql" {
+			return response(200, []byte(`{"data":{"viewer":{"login":"fixture"}}}`), http.Header{}), nil
+		}
+		return response(200, body, h200), nil
+	})
+	content(t, g.RoundTrip(gr, caller))
+	content(t, g.RoundTrip(req("GET", "/repos/o/a/pulls/1"), caller))
+	content(t, g.RoundTrip(req("GET", "/repos/o/b/pulls/1"), caller))
+	files, _ := filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
+	if len(files) != 3 {
+		t.Fatal("seed entries missing", len(files))
+	}
+
+	// A GraphQL mutation names no repo: nothing is deleted, the GraphQL entry
+	// and both REST entries stay on disk as recheck entries.
+	now += 10
+	mut := req("POST", "/graphql")
+	mut.Body = io.NopCloser(strings.NewReader(`{"query":"mutation Write {x}"}`))
+	content(t, g.RoundTrip(mut, caller))
+	files, _ = filepath.Glob(filepath.Join(g.Dir, "rest", "*.json"))
+	if len(files) != 3 {
+		t.Fatal("mutation deleted entries", len(files))
+	}
+
+	// The next GraphQL read goes upstream — a plain read, since the entry
+	// carries no validator for a conditional — and gets the new answer.
+	now += 10
+	after := []byte(`{"data":{"viewer":{"login":"after-write"}}}`)
+	sawGraphQL := false
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/graphql" {
+			sawGraphQL = true
+			return response(200, after, http.Header{}), nil
+		}
+		return response(304, nil, captureHeaders(t, "anon-core-304.headers.txt")), nil
+	})
+	gr2 := req("POST", "/graphql")
+	gr2.Body = io.NopCloser(strings.NewReader(`{"query":"query {viewer{login}}"}`))
+	v := g.RoundTrip(gr2, caller)
+	if !sawGraphQL {
+		t.Fatal("GraphQL read after the mutation did not go upstream")
+	}
+	if !bytes.Equal(content(t, v), after) {
+		t.Fatal("GraphQL read after the mutation did not get the new answer")
+	}
+
+	// Below the floor the old GraphQL answer is not served either: the
+	// refusal stands alone.
+	now += 10
+	mut2 := req("POST", "/graphql")
+	mut2.Body = io.NopCloser(strings.NewReader(`{"query":"mutation Write {x}"}`))
+	content(t, g.RoundTrip(mut2, caller))
+	now += 10
+	g.State.Rates["owner/graphql"] = Rate{Remaining: 100, Reset: now + 3600}
+	gr3 := req("POST", "/graphql")
+	gr3.Body = io.NopCloser(strings.NewReader(`{"query":"query {viewer{login}}"}`))
+	v = g.RoundTrip(gr3, caller)
+	if v.StatusCode != 403 {
+		t.Fatalf("floor-refused GraphQL read served the pre-write answer: %d", v.StatusCode)
+	}
+	content(t, v)
+	delete(g.State.Rates, "owner/graphql")
+
+	// The mutation's global mark covers both repos — correctly, an unscoped
+	// write can have changed anything — so both revalidate once, and their
+	// entries are current again afterwards.
+	now += 10
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		if r.Method != "GET" {
+			return response(200, body, h200), nil
+		}
+		return response(304, nil, captureHeaders(t, "anon-core-304.headers.txt")), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/a/pulls/1"), caller))
+	content(t, g.RoundTrip(req("GET", "/repos/o/b/pulls/1"), caller))
+	if upstream != 2 {
+		t.Fatal("recheck reads after the mutation did not revalidate", upstream)
+	}
+
+	// Now a write in repo a leaves the other repo alone: repo b answers from
+	// cache, repo a revalidates.
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/a/issues"), caller))
+	now += 10
+	before := upstream
+	v = g.RoundTrip(req("GET", "/repos/o/b/pulls/1"), caller)
+	if v.Header.Get("X-Ghgate-Cache") != "hit" {
+		t.Fatal("repo b read after a write in repo a was not served fresh")
+	}
+	content(t, v)
+	if upstream != before {
+		t.Fatal("repo b read went upstream after a write in repo a", upstream)
+	}
+	v = g.RoundTrip(req("GET", "/repos/o/a/pulls/1"), caller)
+	if upstream != before+1 {
+		t.Fatal("repo a read after its repo's write did not revalidate", upstream)
+	}
+	content(t, v)
+}
+
+// A write reads no entry file and deletes none: the mark alone invalidates.
+// Garbage in the store — an unreadable file, an unparseable one, an entry
+// without a validator — must still be there afterwards, byte for byte.
+func TestWriteReadsNoEntryFiles(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, fixture(t), h200), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/pulls/1"), caller))
+
+	rest := filepath.Join(g.Dir, "rest")
+	garbage := map[string][]byte{
+		"unparseable.json": []byte(`{not json`),
+		"locked.json":      []byte(`{not json either`),
+	}
+	for name, data := range garbage {
+		p := filepath.Join(rest, name)
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(filepath.Join(rest, "locked.json"), 0000); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := filepath.Glob(filepath.Join(rest, "*.json"))
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/r/issues"), caller))
+	after, _ := filepath.Glob(filepath.Join(rest, "*.json"))
+	if len(after) != len(before) {
+		t.Fatalf("the write touched entry files: %d before, %d after", len(before), len(after))
+	}
+	// locked.json cannot be read back while it is unreadable — restore its
+	// mode first; what matters is that the write left it in place, content
+	// and all.
+	os.Chmod(filepath.Join(rest, "locked.json"), 0600)
+	for name, data := range garbage {
+		got, err := os.ReadFile(filepath.Join(rest, name))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("garbage file %s changed by the write", name)
+		}
+	}
 }
