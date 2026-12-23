@@ -405,6 +405,15 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	} else if cls.Identity != "owner" {
 		return failure(403, "configured identity unavailable")
 	}
+	// The budget belongs to the login the request carries, not to the caller's
+	// name: without an Authorization header GitHub answers on the anonymous
+	// 60-per-hour budget, and booking that reply under the identity would close
+	// its floor on a number that was never its own. An anonymous request reads
+	// and writes only anonymous/<category> entries.
+	budgetNS := cls.Identity
+	if r.Header.Get("Authorization") == "" {
+		budgetNS = "anonymous"
+	}
 	body := []byte{}
 	if r.Body != nil && r.URL.Path == "/graphql" {
 		var err error
@@ -427,7 +436,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	} else if strings.HasPrefix(r.URL.Path, "/search/") {
 		category = "search"
 	}
-	id := cls.Identity + "/" + category
+	id := budgetNS + "/" + category
 	rate := g.State.Rates[id]
 	key := readKey(r, body)
 	path := filepath.Join(g.Dir, "rest", key+".json")
@@ -461,11 +470,17 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 		return nil
 	}
 	floor := g.floor(category)
+	// The floor of a few hundred protects a budget of thousands. The
+	// anonymous budget is 60, so measured against it every read would be
+	// refused: for the anonymous namespace only exhaustion or a block refuses.
+	if budgetNS == "anonymous" {
+		floor = 1
+	}
 	reason := ""
 	// /rate_limit is free measurement: never budgeted, refused or upstream-counted.
 	freeMeasurement := r.URL.Path == "/rate_limit"
 	for k, v := range g.State.Rates {
-		if strings.HasPrefix(k, cls.Identity+"/") && v.Blocked > now && v.Blocked > rate.Blocked {
+		if strings.HasPrefix(k, budgetNS+"/") && v.Blocked > now && v.Blocked > rate.Blocked {
 			rate.Blocked = v.Blocked
 		}
 	}
@@ -603,8 +618,17 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	if r.URL.Path != "/rate_limit" {
 		observed := resp.Header.Get("X-RateLimit-Resource")
 		if observed != "" {
-			id = cls.Identity + "/" + observed
+			id = budgetNS + "/" + observed
 			rate = g.State.Rates[id]
+		}
+		// Second guard, independent of the request shape: a core reply on the
+		// 60-per-hour limit describes the anonymous budget — no logged-in core
+		// budget is sized 60 — so it is never written to an identity's entry.
+		if (observed == "" && category == "core") || observed == "core" {
+			if resp.Header.Get("X-RateLimit-Limit") == "60" && id != "anonymous/core" {
+				id = "anonymous/core"
+				rate = g.State.Rates[id]
+			}
 		}
 		if remaining, err := strconv.Atoi(resp.Header.Get("X-RateLimit-Remaining")); err == nil {
 			rate.Remaining = remaining

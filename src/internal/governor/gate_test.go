@@ -932,3 +932,117 @@ func TestRevalidationDoesNotCountAgainstCaller(t *testing.T) {
 		t.Fatal("the 304 hour column is missing")
 	}
 }
+
+// anonHeaders reads the real captured anonymous reply (testdata/anon-core-reply,
+// headers only, curl direct without a login) into the rate headers a transport
+// fixture returns.
+func anonHeaders(t *testing.T) http.Header {
+	t.Helper()
+	b, err := os.ReadFile("../../../testdata/anon-core-reply.headers.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := http.Header{}
+	for _, line := range strings.Split(string(b), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || !strings.HasPrefix(strings.ToLower(key), "x-ratelimit-") {
+			continue
+		}
+		h.Set(key, strings.TrimSpace(strings.TrimRight(value, "\r")))
+	}
+	if h.Get("X-Ratelimit-Limit") != "60" {
+		t.Fatal("fixture lost its anonymous-budget signature")
+	}
+	return h
+}
+
+func anonReq(method, path string) *http.Request {
+	r, _ := http.NewRequest(method, "https://api.github.com"+path, nil)
+	return r
+}
+
+func TestAnonymousReplyNeverTouchesOwnerBudget(t *testing.T) {
+	g := setup(t)
+	b := fixture(t)
+	// An authorized roundtrip books owner/core with a healthy remaining.
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, http.Header{"X-Ratelimit-Remaining": []string{"4000"}, "X-Ratelimit-Reset": []string{"11000"}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/pulls/479"), caller))
+	if g.State.Rates["owner/core"].Remaining != 4000 {
+		t.Fatal("seed booking missing")
+	}
+	// An anonymous request — no Authorization header at all — gets the real
+	// captured anonymous reply: 60-limit, 58 remaining.
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, anonHeaders(t)), nil
+	})
+	content(t, g.RoundTrip(anonReq("GET", "/repos/o/r/pulls/480"), caller))
+	if got := g.State.Rates["owner/core"].Remaining; got != 4000 {
+		t.Fatalf("owner/core moved by an anonymous reply: %d", got)
+	}
+	if got := g.State.Rates["anonymous/core"].Remaining; got != 58 {
+		t.Fatalf("anonymous/core not booked: %d", got)
+	}
+	// The owner read right after it is served: the floor measures owner/core,
+	// which the anonymous reply never poisoned.
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, http.Header{"X-Ratelimit-Remaining": []string{"3999"}, "X-Ratelimit-Reset": []string{"11000"}}), nil
+	})
+	r := g.RoundTrip(req("GET", "/repos/o/r/pulls/481"), caller)
+	if r.StatusCode != 200 {
+		t.Fatalf("owner read after anonymous reply refused: %d", r.StatusCode)
+	}
+	content(t, r)
+}
+
+func TestOwnerReplyStillBooks(t *testing.T) {
+	g := setup(t)
+	b := fixture(t)
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, http.Header{"X-Ratelimit-Remaining": []string{"2500"}, "X-Ratelimit-Reset": []string{"11000"}}), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/pulls/479"), caller))
+	if got := g.State.Rates["owner/core"].Remaining; got != 2500 {
+		t.Fatalf("owner reply not booked: %d", got)
+	}
+	if _, exists := g.State.Rates["anonymous/core"]; exists {
+		t.Fatal("an authorized reply wrote the anonymous budget")
+	}
+	// The second guard, whatever the request looked like: even an authorized
+	// request whose reply carries the 60-limit books anonymous/core — a header
+	// stripped anywhere in flight cannot poison the owner entry.
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, anonHeaders(t)), nil
+	})
+	content(t, g.RoundTrip(req("GET", "/repos/o/r/pulls/482"), caller))
+	if got := g.State.Rates["owner/core"].Remaining; got != 2500 {
+		t.Fatalf("owner/core moved by a 60-limit reply: %d", got)
+	}
+	if got := g.State.Rates["anonymous/core"].Remaining; got != 58 {
+		t.Fatalf("60-limit reply not booked anonymous: %d", got)
+	}
+}
+
+func TestAnonymousFloorIsExhaustionOnly(t *testing.T) {
+	g := setup(t)
+	b := fixture(t)
+	// Anonymous remaining 10 of 60: far under the owner floor of 500, yet the
+	// read must pass — only 0 or a block refuses the anonymous budget.
+	g.State.Rates["anonymous/core"] = Rate{Remaining: 10, Reset: 11000}
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		return response(200, b, anonHeaders(t)), nil
+	})
+	r := g.RoundTrip(anonReq("GET", "/repos/o/r/pulls/479"), caller)
+	if r.StatusCode != 200 {
+		t.Fatalf("anonymous read at remaining 10 refused: %d", r.StatusCode)
+	}
+	content(t, r)
+	// Exhausted anonymous budget refuses the read.
+	g.State.Rates["anonymous/core"] = Rate{Remaining: 0, Reset: 11000}
+	r = g.RoundTrip(anonReq("GET", "/repos/o/r/pulls/482"), caller)
+	if r.StatusCode != 403 {
+		t.Fatalf("exhausted anonymous read not refused: %d", r.StatusCode)
+	}
+	content(t, r)
+}
