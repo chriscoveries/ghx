@@ -245,11 +245,11 @@ func oversizeAnswer(resp *protocol.Response) *protocol.Response {
 	if resp == nil || protocol.ExecResponseFits(resp.Stdout, resp.Stderr, resp.ExitCode) {
 		return resp
 	}
-	size := len(resp.Stdout) + len(resp.Stderr)
+	size := protocol.ExecResponseWireSize(resp.Stdout, resp.Stderr, resp.ExitCode)
 	return &protocol.Response{
 		ExitCode: 1,
 		Stderr: []byte(fmt.Sprintf(
-			"ghx: response is %d bytes, over the %d-byte IPC message limit; run the command with a pipe as stdin to execute it directly\n",
+			"ghx: response is %d bytes as sent, over the %d-byte IPC message limit; run the command with a pipe as stdin to execute it directly\n",
 			size, protocol.MaxMessageSize)),
 	}
 }
