@@ -70,12 +70,9 @@ type Response struct {
 // MaxMessageSize is the maximum encoded JSON message accepted by ReadMessage.
 const MaxMessageSize = 10 * 1024 * 1024
 
-// ExecResponseFits reports whether a command result fits the IPC message limit.
-func ExecResponseFits(stdout, stderr []byte, exitCode int) bool {
-	if len(stdout) > MaxMessageSize || len(stderr) > MaxMessageSize {
-		return false
-	}
-
+// ExecResponseWireSize is the JSON message size a command result is sent with:
+// the fixed envelope plus both streams base64-encoded, as they cross the wire.
+func ExecResponseWireSize(stdout, stderr []byte, exitCode int) int {
 	// The uncached envelope is one byte larger than the cached envelope.
 	size := len(`{"exit_code":,"cached":false}`) + len(strconv.Itoa(exitCode))
 	if len(stdout) > 0 {
@@ -84,7 +81,16 @@ func ExecResponseFits(stdout, stderr []byte, exitCode int) bool {
 	if len(stderr) > 0 {
 		size += len(`,"stderr":""`) + base64.StdEncoding.EncodedLen(len(stderr))
 	}
-	return size <= MaxMessageSize
+	return size
+}
+
+// ExecResponseFits reports whether a command result fits the IPC message limit.
+func ExecResponseFits(stdout, stderr []byte, exitCode int) bool {
+	if len(stdout) > MaxMessageSize || len(stderr) > MaxMessageSize {
+		return false
+	}
+
+	return ExecResponseWireSize(stdout, stderr, exitCode) <= MaxMessageSize
 }
 
 // WriteMessage writes a length-prefixed JSON message to a writer.

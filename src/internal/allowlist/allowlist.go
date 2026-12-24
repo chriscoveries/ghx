@@ -355,6 +355,11 @@ func (c *Classifier) classifyAPI(args []string) Classification {
 	path, query, _ := strings.Cut(strings.TrimPrefix(endpoint, "/"), "?")
 	cl.Immutable = shaAddressedPath.MatchString(path) && !strings.Contains(query, "ref=")
 	cl.Settles = settlingPath.MatchString(path)
+	if archivePath.MatchString(path) {
+		// Archive downloads are binary payloads sized far beyond the IPC
+		// message limit; the daemon could never return them to the client.
+		return Classification{Type: Passthrough, Resource: ResourceAPI}
+	}
 	if !resource.ParseAPI(args).Valid {
 		return Classification{Type: Passthrough, Resource: ResourceAPI}
 	}
@@ -364,6 +369,7 @@ func (c *Classifier) classifyAPI(args []string) Classification {
 var (
 	shaAddressedPath = regexp.MustCompile(`^repos/[^/{}]+/[^/{}]+/(commits|git/commits|git/trees|git/blobs)/[0-9a-fA-F]{40}$`)
 	settlingPath     = regexp.MustCompile(`^repos/[^/]+/[^/]+/actions/(runs|jobs)/[0-9]+$`)
+	archivePath      = regexp.MustCompile(`^repos/[^/]+/[^/]+/(tarball|zipball)(/.*)?$`)
 )
 
 func isDigits(s string) bool {

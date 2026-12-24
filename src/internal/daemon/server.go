@@ -219,6 +219,10 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	resp := s.handler.Handle(&req)
 
+	if req.Type == protocol.TypeExec {
+		resp = oversizeAnswer(resp)
+	}
+
 	// Check for shutdown request
 	if req.Type == protocol.TypeShutdown {
 		if err := protocol.WriteMessage(conn, resp); err != nil {
@@ -230,6 +234,23 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	if err := protocol.WriteMessage(conn, resp); err != nil {
 		log.Printf("write response: %v", err)
+	}
+}
+
+// oversizeAnswer replaces a command result that cannot cross the IPC message
+// limit with a clear error naming the size and the limit. Without it the
+// daemon writes a message the client refuses to read, and the caller sees a
+// bare transport error after the quota was already spent.
+func oversizeAnswer(resp *protocol.Response) *protocol.Response {
+	if resp == nil || protocol.ExecResponseFits(resp.Stdout, resp.Stderr, resp.ExitCode) {
+		return resp
+	}
+	size := protocol.ExecResponseWireSize(resp.Stdout, resp.Stderr, resp.ExitCode)
+	return &protocol.Response{
+		ExitCode: 1,
+		Stderr: []byte(fmt.Sprintf(
+			"ghx: response is %d bytes as sent, over the %d-byte IPC message limit; run the command with a pipe as stdin to execute it directly\n",
+			size, protocol.MaxMessageSize)),
 	}
 }
 
