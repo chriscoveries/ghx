@@ -125,6 +125,38 @@ func TestAPIClassification(t *testing.T) {
 	}
 }
 
+func TestAPIArchiveDownloadsArePassthrough(t *testing.T) {
+	c := NewClassifier(nil)
+
+	for _, endpoint := range []string{
+		"repos/cli/cli/tarball",
+		"repos/cli/cli/tarball/v2.0.0",
+		"repos/cli/cli/zipball",
+		"repos/cli/cli/zipball/refs/heads/main",
+		"/repos/cli/cli/tarball/v2.0.0",
+	} {
+		cl := c.Classify([]string{"api", endpoint})
+		if cl.Type != Passthrough {
+			t.Errorf("api %s: type=%d, want Passthrough", endpoint, cl.Type)
+		}
+		if cl.Resource != ResourceAPI {
+			t.Errorf("api %s: resource=%s, want %s", endpoint, cl.Resource, ResourceAPI)
+		}
+	}
+
+	// A non-GET archive request stays a mutation.
+	cl := c.Classify([]string{"api", "-X", "POST", "repos/cli/cli/tarball"})
+	if cl.Type != Mutation {
+		t.Errorf("POST api tarball: type=%d, want Mutation", cl.Type)
+	}
+
+	// Paths that merely contain the words remain cacheable API reads.
+	cl = c.Classify([]string{"api", "repos/cli/cli/releases/latest"})
+	if cl.Type != Cacheable {
+		t.Errorf("api releases/latest: type=%d, want Cacheable", cl.Type)
+	}
+}
+
 func TestAdditionalCacheable(t *testing.T) {
 	c := NewClassifier([]string{"gh status", "gh variable list"})
 	// Single-word additional command
