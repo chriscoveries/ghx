@@ -223,6 +223,13 @@ func New(dir string) (*Gate, error) {
 	if g.State.WriteMarks == nil {
 		g.State.WriteMarks = map[string]int64{}
 	}
+	// Earlier builds saved marks in the casing of the request.
+	for scope, at := range g.State.WriteMarks {
+		if folded := repoScope(scope); folded != "" && folded != scope {
+			delete(g.State.WriteMarks, scope)
+			g.markWrite(folded, at)
+		}
+	}
 	if g.Policy.Floor < 500 {
 		return nil, fmt.Errorf("floor must be >= 500")
 	}
