@@ -108,6 +108,45 @@ func TestConditionalListFallsBackForUnmappedFilters(t *testing.T) {
 	}
 }
 
+func TestConcurrentConditionalListsShareOneRequest(t *testing.T) {
+	h := newTestHandler()
+	h.cfg.ResourceViews = true
+	calls, release := make(chan struct{}, 8), make(chan struct{})
+	h.execute = func(_ context.Context, _ string, args []string, _ string, _ authenv.Environment) *executor.Result {
+		calls <- struct{}{}
+		<-release
+		return &executor.Result{Stdout: httpResponse("200 OK", `"etag-1"`, runsCollection)}
+	}
+	answers := make(chan *protocol.Response, 2)
+	ask := func(limit string) {
+		answers <- h.Handle(&protocol.Request{
+			Args:    []string{"run", "list", "--json", "databaseId,status", "-L", limit},
+			Context: execctx.ExecContext{RepoBound: true, Host: "github.com", Repo: "chriscoveries/cifast", TokenHash: "identity"},
+		})
+	}
+	go ask("2")
+	select {
+	case <-calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first read did not start")
+	}
+	go ask("2")
+	shared := true
+	select {
+	case <-calls:
+		shared = false
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	first, second := <-answers, <-answers
+	if !shared {
+		t.Fatal("two reads of one list at the same time sent two requests")
+	}
+	if first.ExitCode != 0 || len(first.Stdout) == 0 || string(first.Stdout) != string(second.Stdout) {
+		t.Fatalf("answers differ: %d %q and %d %q", first.ExitCode, first.Stdout, second.ExitCode, second.Stdout)
+	}
+}
+
 func TestTranslateRunsKeepsEveryFieldForLaterProjections(t *testing.T) {
 	out, err := translateRuns([]byte(runsCollection), strings.Split(resource.ListFields("run"), ","))
 	if err != nil {

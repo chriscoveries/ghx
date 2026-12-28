@@ -75,6 +75,27 @@ func TestMutations(t *testing.T) {
 		{[]string{"repo", "sync"}, Mutation},
 		{[]string{"pr", "update-branch", "1"}, Mutation},
 		{[]string{"project", "item-add", "1"}, Mutation},
+		{[]string{"pr", "new"}, Mutation},
+		{[]string{"pr", "revert", "42"}, Mutation},
+		{[]string{"issue", "develop", "1"}, Mutation},
+		{[]string{"repo", "archive", "o/r"}, Mutation},
+		{[]string{"repo", "unarchive", "o/r"}, Mutation},
+		{[]string{"repo", "rename", "r2"}, Mutation},
+		{[]string{"repo", "fork", "o/r"}, Mutation},
+		{[]string{"gist", "rename", "1", "a", "b"}, Mutation},
+		{[]string{"secret", "remove", "MY_SECRET"}, Mutation},
+		{[]string{"variable", "remove", "MY_VAR"}, Mutation},
+		{[]string{"release", "delete-asset", "v1", "a.tgz"}, Mutation},
+		{[]string{"project", "copy", "1"}, Mutation},
+		{[]string{"project", "link", "1"}, Mutation},
+		{[]string{"project", "unlink", "1"}, Mutation},
+		{[]string{"project", "mark-template", "1"}, Mutation},
+		{[]string{"project", "field-create", "1"}, Mutation},
+		{[]string{"project", "field-delete"}, Mutation},
+		{[]string{"project", "item-create", "1"}, Mutation},
+		{[]string{"project", "item-edit"}, Mutation},
+		{[]string{"project", "item-delete", "1"}, Mutation},
+		{[]string{"project", "item-archive", "1"}, Mutation},
 	}
 
 	for _, tt := range tests {
@@ -300,6 +321,25 @@ func TestLifetimeHints(t *testing.T) {
 		if got.Immutable != tt.immutable || got.Settles != tt.settles {
 			t.Errorf("Classify(%q) immutable=%v settles=%v, want %v %v", tt.args, got.Immutable, got.Settles, tt.immutable, tt.settles)
 
+		}
+	}
+}
+
+func TestRepoFlagReadsURLsLikeGH(t *testing.T) {
+	c := NewClassifier(nil)
+	tests := []struct{ flag, host, repo string }{
+		{"o/r", "", "o/r"},
+		{"O/R", "", "o/r"},
+		{"GHE.io/O/R", "ghe.io", "o/r"},
+		{"https://github.com/o/r", "github.com", "o/r"},
+		{"https://github.com/o/r.git/", "github.com", "o/r"},
+		{"HTTPS://GitHub.com/O/R.git", "github.com", "o/r"},
+		{"github.com:o/r", "", ""},
+	}
+	for _, tt := range tests {
+		got := c.Classify([]string{"issue", "view", "1", "-R", tt.flag})
+		if got.TargetHost != tt.host || got.TargetRepo != tt.repo || got.IgnoreRepo != (tt.repo != "") {
+			t.Errorf("-R %s: host %q repo %q ignoreRepo %v, want %q %q", tt.flag, got.TargetHost, got.TargetRepo, got.IgnoreRepo, tt.host, tt.repo)
 		}
 	}
 }

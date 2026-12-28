@@ -122,15 +122,34 @@ var mutatingActions = map[string]bool{
 	"disable":       true,
 	"update-branch": true,
 	"sync":          true,
+	"new":           true, // gh's alias of create
+	"remove":        true, // gh's alias of delete
+	"rename":        true,
+	"archive":       true,
+	"unarchive":     true,
+	"revert":        true,
+	"fork":          true,
+	"develop":       true,
 }
 
 // mutationResourceOverrides identify special mutation actions and, where
 // necessary, route them to the resource their effect changes.
 var mutationResourceOverrides = map[string]ResourceType{
-	"workflow run":     ResourceRun,
-	"label clone":      ResourceLabel,
-	"release upload":   ResourceRelease,
-	"project item-add": ResourceProject,
+	"workflow run":          ResourceRun,
+	"label clone":           ResourceLabel,
+	"release upload":        ResourceRelease,
+	"release delete-asset":  ResourceRelease,
+	"project copy":          ResourceProject,
+	"project link":          ResourceProject,
+	"project unlink":        ResourceProject,
+	"project mark-template": ResourceProject,
+	"project field-create":  ResourceProject,
+	"project field-delete":  ResourceProject,
+	"project item-add":      ResourceProject,
+	"project item-create":   ResourceProject,
+	"project item-edit":     ResourceProject,
+	"project item-delete":   ResourceProject,
+	"project item-archive":  ResourceProject,
 }
 
 var subcommandResourceMap = map[string]ResourceType{
@@ -482,24 +501,13 @@ func repoFlag(args []string) (host, repo string) {
 	return host, repo
 }
 
+// parseRepoSelector leaves the host empty when the selector names none.
 func parseRepoSelector(v string) (host, repo string) {
-	v = strings.TrimSuffix(v, ".git")
-	if i := strings.Index(v, "://"); i >= 0 {
-		v = v[i+3:]
+	host, repo = resource.Repository("", v)
+	if repo == "" || strings.Count(v, "/") == 1 {
+		host = ""
 	}
-	parts := strings.Split(strings.Trim(v, "/"), "/")
-	for _, p := range parts {
-		if p == "" {
-			return "", ""
-		}
-	}
-	switch len(parts) {
-	case 2:
-		return "", parts[0] + "/" + parts[1]
-	case 3:
-		return parts[0], parts[1] + "/" + parts[2]
-	}
-	return "", ""
+	return host, repo
 }
 
 // apiScope derives key scope for gh api. gh fills {owner}, {repo}, and

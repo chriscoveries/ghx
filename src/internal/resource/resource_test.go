@@ -131,3 +131,21 @@ func TestDependencyIdentity(t *testing.T) {
 		t.Fatal("explicit repository edit scoped to caller repo")
 	}
 }
+
+func TestRepositoryReadsURLsLikeGH(t *testing.T) {
+	for _, tt := range []struct{ selector, host, repo string }{
+		{"O/R", "github.com", "o/r"},
+		{"GHE.io/O/R", "ghe.io", "o/r"},
+		{"https://github.com/o/r.git", "github.com", "o/r"},
+		{"https://github.com/o/r.git/", "github.com", "o/r"},
+		{"http://github.com/o/r", "github.com", "o/r"},
+		{"HTTPS://GitHub.com/O/R", "github.com", "o/r"},
+		// Not a name this package can vouch for: unresolved, never a wrong name.
+		{"github.com:o/r", "github.com", ""},
+		{"https://github.com/o/r/pulls", "github.com", ""},
+	} {
+		if host, repo := Repository("github.com", tt.selector); repo != tt.repo || (repo != "" && host != tt.host) {
+			t.Errorf("Repository(%q) = %q %q, want %q %q", tt.selector, host, repo, tt.host, tt.repo)
+		}
+	}
+}

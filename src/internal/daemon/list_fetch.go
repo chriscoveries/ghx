@@ -16,6 +16,7 @@ import (
 	"github.com/brunoborges/ghx/src/internal/allowlist"
 	"github.com/brunoborges/ghx/src/internal/cache"
 	execctx "github.com/brunoborges/ghx/src/internal/context"
+	"github.com/brunoborges/ghx/src/internal/executor"
 	"github.com/brunoborges/ghx/src/internal/metrics"
 	"github.com/brunoborges/ghx/src/internal/protocol"
 	"github.com/brunoborges/ghx/src/internal/resource"
@@ -157,7 +158,9 @@ func (h *Handler) handleConditionalList(req *protocol.Request, s *resource.Shape
 	if old != nil && old.ETag != "" {
 		args = append(args, "--header", "If-None-Match: "+old.ETag)
 	}
-	r := h.execGH(args, req.WorkDir, req.AuthEnv)
+	r, coalesced := h.doSingleflightExec(fmt.Sprintf("list/%s/%d", key, version), func() *executor.Result {
+		return h.execGH(args, req.WorkDir, req.AuthEnv)
+	})
 	// A known upstream outage or rate limit is already a terminal observation.
 	// Do not turn it into an additional superset and native request.
 	if r.ExitCode != 0 && upstreamUnavailable(r.Stderr) {
@@ -214,6 +217,9 @@ func (h *Handler) handleConditionalList(req *protocol.Request, s *resource.Shape
 	}
 	if _, err := s.Project(body); err != nil {
 		return nil
+	}
+	if coalesced {
+		status = metrics.ResultCoalesced
 	}
 	h.stats.Record(cmdKey, key, status, time.Since(start).Seconds()*1000)
 	return h.renderResource(req, s, body, nil, status != metrics.ResultMiss)
