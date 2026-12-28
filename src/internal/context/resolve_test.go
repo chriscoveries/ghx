@@ -37,3 +37,15 @@ func TestTokenHashIsFullSHA256Fingerprint(t *testing.T) {
 		t.Fatal("tokenHash() is not deterministic")
 	}
 }
+
+// GitHub ignores the casing of host, owner and name.
+func TestCacheKeyIgnoresRepositoryCasing(t *testing.T) {
+	args := []string{"run", "list"}
+	want := CacheKey(ExecContext{Host: "github.com", Repo: "owner/repo", Branch: "main"}, args)
+	if CacheKey(ExecContext{Host: "GitHub.com", Repo: "Owner/Repo", Branch: "main"}, args) != want {
+		t.Fatal("two spellings of one repository have two cache keys")
+	}
+	if CacheKey(ExecContext{Host: "github.com", Repo: "owner/repo", Branch: "Main"}, args) == want {
+		t.Fatal("branch names keep their casing")
+	}
+}
