@@ -72,9 +72,10 @@ type State struct {
 	Counts    map[string]int64
 	NextWrite int64
 	// WriteMarks is the write-invalidation clock: key "" is the global mark
-	// of a write that names no repo, key "/repos/OWNER/NAME" the mark of a
-	// repo-scoped write. An entry stored at or before its mark is kept for
-	// its validator but is never served without going upstream again.
+	// of a write that names no repo, key "/repos/owner/name" (lower case, see
+	// repoScope) the mark of a repo-scoped write. An entry stored at or before
+	// its mark is kept for its validator but is never served without going
+	// upstream again.
 	WriteMarks map[string]int64
 }
 type Entry struct {
@@ -221,6 +222,13 @@ func New(dir string) (*Gate, error) {
 	}
 	if g.State.WriteMarks == nil {
 		g.State.WriteMarks = map[string]int64{}
+	}
+	// Earlier builds saved marks in the casing of the request.
+	for scope, at := range g.State.WriteMarks {
+		if folded := repoScope(scope); folded != "" && folded != scope {
+			delete(g.State.WriteMarks, scope)
+			g.markWrite(folded, at)
+		}
 	}
 	if g.Policy.Floor < 500 {
 		return nil, fmt.Errorf("floor must be >= 500")
@@ -792,10 +800,11 @@ func (g *Gate) floor(category string) int {
 
 // repoScope returns the "/repos/OWNER/NAME" prefix a request path belongs to,
 // or "" when the request is not repo-scoped and a write must clear everything.
+// GitHub ignores the casing of both names, so the scope is lower case.
 func repoScope(path string) string {
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if len(parts) >= 3 && parts[0] == "repos" {
-		return "/repos/" + parts[1] + "/" + parts[2]
+		return "/repos/" + strings.ToLower(parts[1]) + "/" + strings.ToLower(parts[2])
 	}
 	return ""
 }
