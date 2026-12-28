@@ -190,8 +190,9 @@ func (h *Handler) handleConditionalList(req *protocol.Request, s *resource.Shape
 		// closes the race between a separate Version check and this insertion.
 		refreshed := *old
 		refreshed.CachedAt = time.Now()
-		if tag == "" {
-			refreshed.ETag = old.ETag
+		refreshed.TTL = h.requestTTL(req, cmdKey)
+		if tag != "" {
+			refreshed.ETag = tag
 		}
 		if !h.cache.SetVersion(&refreshed, version) {
 			h.stats.Record(cmdKey, key, metrics.ResultMiss, time.Since(start).Seconds()*1000)
