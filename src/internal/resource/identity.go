@@ -16,18 +16,21 @@ func Repository(host, repo string) (string, string) {
 	if host == "" {
 		host = "github.com"
 	}
-	if strings.HasPrefix(repo, "https://") {
+	if lower := strings.ToLower(repo); strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
 		u, err := url.Parse(repo)
 		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 			return host, ""
 		}
-		host, repo = u.Host, strings.Trim(u.Path, "/")
+		host, repo = u.Host, strings.TrimSuffix(strings.Trim(u.Path, "/"), ".git")
+		if strings.Count(repo, "/") != 1 {
+			return strings.ToLower(host), ""
+		}
 	}
 	parts := strings.Split(repo, "/")
 	if len(parts) == 3 {
 		host, parts = parts[0], parts[1:]
 	}
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(strings.Join(parts, ""), "{}?# ") {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(strings.Join(parts, ""), "{}?#: ") {
 		return strings.ToLower(host), ""
 	}
 	return strings.ToLower(host), strings.ToLower(strings.Join(parts, "/"))

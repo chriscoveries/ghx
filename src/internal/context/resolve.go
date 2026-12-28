@@ -110,7 +110,7 @@ func tokenHash(token string) string {
 // CacheKey builds a deterministic cache key from the execution context and command args.
 func CacheKey(ctx ExecContext, args []string) string {
 	key := fmt.Sprintf("epoch=%s\nhost=%s\nrepo=%s\nbranch=%s\ntoken=%s\nargs=%s\n",
-		ctx.Epoch, ctx.Host, ctx.Repo, ctx.Branch, ctx.TokenHash, strings.Join(args, "\x00"))
+		ctx.Epoch, strings.ToLower(ctx.Host), strings.ToLower(ctx.Repo), ctx.Branch, ctx.TokenHash, strings.Join(args, "\x00"))
 	hash := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("%x", hash)
 }
