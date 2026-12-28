@@ -1339,3 +1339,76 @@ func TestWriteReadsNoEntryFiles(t *testing.T) {
 		}
 	}
 }
+
+// GitHub owner and repository names are case-insensitive: a write using
+// different casing must mark the same repo scope for revalidation as a
+// cached read stored under the original casing.
+func TestWriteMarksRecheckCaseInsensitiveRepo(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	body := fixture(t)
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		if r.Method != "GET" {
+			return response(200, body, h200), nil
+		}
+		if r.Header.Get("If-None-Match") != "" {
+			return response(304, nil, http.Header{"X-Ratelimit-Remaining": []string{"1000"}, "X-Ratelimit-Reset": []string{"11000"}}), nil
+		}
+		return response(200, body, h200), nil
+	})
+
+	content(t, g.RoundTrip(req("GET", "/repos/Owner/Repo/pulls/1"), caller))
+	if upstream != 1 {
+		t.Fatalf("expected initial read upstream, got %d", upstream)
+	}
+
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/owner/repo/issues"), caller))
+	if upstream != 2 {
+		t.Fatalf("expected write upstream, got %d", upstream)
+	}
+
+	now += 10
+	v := g.RoundTrip(req("GET", "/repos/Owner/Repo/pulls/1"), caller)
+	if v.Header.Get("X-Ghgate-Cache") == "hit" {
+		t.Fatal("read after differently-cased write in same repo served stale cache hit")
+	}
+	content(t, v)
+	if upstream != 3 {
+		t.Fatalf("expected recheck read to revalidate upstream, got %d", upstream)
+	}
+}
+
+// Marks saved by a build that kept the casing of the request must still cover
+// their entries after a restart: without that, an entry a write had already
+// invalidated would be served as fresh again.
+func TestSavedMixedCaseMarkStillCoversItsRepo(t *testing.T) {
+	g := setup(t)
+	h200 := captureHeaders(t, "anon-core-reply.headers.txt")
+	upstream := 0
+	tr := transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), h200), nil
+	})
+	g.Transport = tr
+	content(t, g.RoundTrip(req("GET", "/repos/Owner/Repo/pulls/1"), caller))
+	g.State.WriteMarks = map[string]int64{"/repos/Owner/Repo": 10010, "/repos/owner/repo": 9000}
+	if err := g.persist(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := New(g.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Now = func() time.Time { return time.Unix(10020, 0) }
+	restarted.Transport = tr
+	content(t, restarted.RoundTrip(req("GET", "/repos/Owner/Repo/pulls/1"), caller))
+	if upstream != 2 {
+		t.Fatalf("a saved mark lost its entry over the restart: %d upstream calls, want 2", upstream)
+	}
+}
