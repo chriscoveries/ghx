@@ -129,3 +129,58 @@ func TestTranslateRunsKeepsEveryFieldForLaterProjections(t *testing.T) {
 		t.Fatalf("id lost precision: %s", rows[0]["databaseId"])
 	}
 }
+
+// A 304 renews the stored entry for the request that asked: its validator comes
+// from that response and its lifetime from that request, not from the entry.
+func TestConditionalListTakesMetadataFromThe304(t *testing.T) {
+	for _, tc := range []struct{ name, tag, wantTag string }{
+		{"new validator", `"etag-2"`, `"etag-2"`},
+		{"no validator", "", `"etag-1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler()
+			h.cfg.ResourceViews = true
+			answers := [][]byte{
+				httpResponse("200 OK", `"etag-1"`, runsCollection),
+				httpResponse("304 Not Modified", tc.tag, ""),
+			}
+			h.execute = func(_ context.Context, _ string, args []string, _ string, _ authenv.Environment) *executor.Result {
+				if len(answers) == 0 {
+					t.Errorf("unexpected third read %v", args)
+					return &executor.Result{ExitCode: 1}
+				}
+				answer := answers[0]
+				answers = answers[1:]
+				return &executor.Result{Stdout: answer}
+			}
+			req := &protocol.Request{
+				Args:        []string{"run", "list", "--json", "databaseId", "-L", "1"},
+				Context:     execctx.ExecContext{RepoBound: true, Host: "github.com", Repo: "owner/repo", TokenHash: "identity"},
+				TTLOverride: 3600,
+			}
+			if r := h.Handle(req); r.ExitCode != 0 {
+				t.Fatalf("first read failed: %s", r.Stderr)
+			}
+			shape := resource.PrepareList(req.Context, req.Args)
+			key := execctx.CacheKey(shape.Context, shape.Args)
+			aged := *h.cache.Peek(key)
+			if aged.TTL != time.Hour {
+				t.Fatalf("first lifetime = %v, want the caller's hour", aged.TTL)
+			}
+			aged.CachedAt = time.Now().Add(-2 * time.Hour)
+			h.cache.Set(&aged)
+
+			req.TTLOverride = 0
+			if r := h.Handle(req); r.ExitCode != 0 || !r.Cached {
+				t.Fatalf("revalidated read: exit=%d cached=%v", r.ExitCode, r.Cached)
+			}
+			entry := h.cache.Peek(key)
+			if entry.ETag != tc.wantTag {
+				t.Errorf("validator = %s, want %s", entry.ETag, tc.wantTag)
+			}
+			if want := h.cfg.CommandTTL("run_list"); entry.TTL != want {
+				t.Errorf("lifetime = %v, want %v", entry.TTL, want)
+			}
+		})
+	}
+}
