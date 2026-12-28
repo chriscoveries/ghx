@@ -52,7 +52,7 @@ func (g *Gate) Start(addr string) (net.Listener, error) {
 		}
 		// Only GitHub API TLS is terminated. Other HTTPS hosts retain opaque native TLS.
 		var remote net.Conn
-		if r.Host != "api.github.com:443" {
+		if !strings.EqualFold(r.Host, "api.github.com:443") {
 			var err error
 			remote, err = net.DialTimeout("tcp", r.Host, 5*time.Second)
 			if err != nil {

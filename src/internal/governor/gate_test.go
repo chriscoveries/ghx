@@ -2,8 +2,17 @@ package governor
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"fmt"
 	"io"
+	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1410,5 +1419,137 @@ func TestSavedMixedCaseMarkStillCoversItsRepo(t *testing.T) {
 	content(t, restarted.RoundTrip(req("GET", "/repos/Owner/Repo/pulls/1"), caller))
 	if upstream != 2 {
 		t.Fatalf("a saved mark lost its entry over the restart: %d upstream calls, want 2", upstream)
+	}
+}
+
+// GitHub's CLI reads pull requests and issues over GraphQL. A REST write in a
+// repository can change those answers too, so cached GraphQL reads that name
+// the repository, or that name none, go upstream again. A read that names
+// another repository stays a hit.
+func TestRepoWriteRechecksGraphQLReads(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		if r.URL.Path == "/graphql" {
+			return response(200, []byte(`{"data":{"viewer":{"login":"fixture"}}}`), http.Header{}), nil
+		}
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	read := func(body string) bool {
+		r := req("POST", "/graphql")
+		r.Body = io.NopCloser(strings.NewReader(body))
+		before := upstream
+		content(t, g.RoundTrip(r, caller))
+		return upstream > before
+	}
+	const pull = `{"query":"query P($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){pullRequest(number:479){state}}}","variables":{"owner":"%s","repo":"%s"}}`
+	const view = `{"query":"query V($owner:String!,$name:String!){repository(owner:$owner,name:$name){id}}","variables":{"owner":"o","name":"a"}}`
+	const two = `{"query":"query T($owner:String!,$name:String!){x:repository(owner:$owner,name:$name){id} y:repository(owner:\"o\",name:\"a\"){id}}","variables":{"owner":"o","name":"b"}}`
+	const node = `{"query":"query N($id:ID!){node(id:$id){id}}","variables":{"id":"PR_1"}}`
+	tests := []struct {
+		name, body string
+		recheck    bool
+	}{
+		{"the written repository", fmt.Sprintf(pull, "o", "a"), true},
+		{"the written repository in another casing", fmt.Sprintf(pull, "O", "A"), true},
+		{"owner and name", view, true},
+		{"two repositories", two, true},
+		{"no repository", node, true},
+		{"another repository", fmt.Sprintf(pull, "o", "b"), false},
+	}
+	for _, tt := range tests {
+		if !read(tt.body) || read(tt.body) {
+			t.Fatalf("%s: the read was not stored", tt.name)
+		}
+	}
+	now += 10
+	content(t, g.RoundTrip(req("PUT", "/repos/o/a/pulls/479/merge"), caller))
+	now += 10
+	for _, tt := range tests {
+		if got := read(tt.body); got != tt.recheck {
+			t.Errorf("%s: went upstream after the write = %v, want %v", tt.name, got, tt.recheck)
+		}
+	}
+	// A recheck stores the new answer: the next read is a hit again.
+	for _, tt := range tests {
+		if read(tt.body) {
+			t.Errorf("%s: not fresh again after the recheck", tt.name)
+		}
+	}
+}
+
+// Page links carry /repositories/ID/ instead of the names, so no write can be
+// matched to them. Any repository's write makes them recheck.
+func TestRepoWriteRechecksReadsByRepositoryID(t *testing.T) {
+	g := setup(t)
+	now := int64(10000)
+	g.Now = func() time.Time { return time.Unix(now, 0) }
+	upstream := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		upstream++
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	const page = "/repositories/1/pulls"
+	content(t, g.RoundTrip(req("GET", page), caller))
+	now += 10
+	content(t, g.RoundTrip(req("POST", "/repos/o/a/pulls"), caller))
+	now += 10
+	before := upstream
+	content(t, g.RoundTrip(req("GET", page), caller))
+	if upstream == before {
+		t.Fatal("a page read by repository ID was served from before the write")
+	}
+}
+
+// Host names have no casing. A client that spells the API host differently
+// must meet the same gate, not an uncounted tunnel past it.
+func TestProxyTerminatesTheAPIHostInAnyCasing(t *testing.T) {
+	g := setup(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"api.github.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, block := range map[string]*pem.Block{"ca.pem": {Type: "CERTIFICATE", Bytes: der}, "ca-key.pem": {Type: "EC PRIVATE KEY", Bytes: private}} {
+		if err := os.WriteFile(filepath.Join(g.Dir, name), pem.EncodeToMemory(block), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	g.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return response(200, fixture(t), http.Header{}), nil
+	})
+	ln, err := g.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	proxy, err := url.Parse(ProxyURL(ln.Addr().String(), caller, g.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		Proxy: http.ProxyURL(proxy), TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: "api.github.com"}}}
+	r, err := client.Get("https://API.GitHub.com/repos/o/r/pulls/479")
+	if err != nil {
+		t.Fatalf("the request went past the gate: %v", err)
+	}
+	if !bytes.Equal(content(t, r), fixture(t)) || calls != 1 {
+		t.Fatal("the gate did not answer", calls)
 	}
 }

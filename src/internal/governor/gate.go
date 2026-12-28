@@ -75,7 +75,7 @@ type State struct {
 	// of a write that names no repo, key "/repos/owner/name" (lower case, see
 	// repoScope) the mark of a repo-scoped write. An entry stored at or before
 	// its mark is kept for its validator but is never served without going
-	// upstream again.
+	// upstream again. Key anyRepo is the latest mark of any repository.
 	WriteMarks map[string]int64
 }
 type Entry struct {
@@ -470,7 +470,7 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	recheck := false
 	if e.At > 0 {
 		mark := g.State.WriteMarks[""]
-		if scope := repoScope(e.URL); scope != "" && g.State.WriteMarks[scope] > mark {
+		if scope := readScope(e.URL, body); scope != "" && g.State.WriteMarks[scope] > mark {
 			mark = g.State.WriteMarks[scope]
 		}
 		// An entry without a URL cannot be scoped to anything, so no write
@@ -589,14 +589,20 @@ func (g *Gate) RoundTrip(r *http.Request, c Caller) (result *http.Response) {
 	}
 	if !read {
 		// A write invalidates what it can have changed. A repo-scoped write
-		// marks only that repo's reads: check-runs and run lists for other
+		// marks only that repo's reads and those that may include it (readScope): check-runs and run lists for other
 		// repos are untouched by it, and wiping them turns every watching lane
 		// into a revalidation. Anything else (GraphQL mutations, /user,
 		// /orgs, /notifications) can affect reads we cannot name, so its mark
 		// is the global one.
 		scope := repoScope(r.URL.Path)
-		g.markWrite(scope, now)
-		defer func() { g.markWrite(scope, g.Now().Unix()) }()
+		mark := func(at int64) {
+			g.markWrite(scope, at)
+			if scope != "" {
+				g.markWrite(anyRepo, at)
+			}
+		}
+		mark(now)
+		defer func() { mark(g.Now().Unix()) }()
 		if wait := time.Duration(g.State.NextWrite - g.Now().UnixNano()); wait > 0 {
 			time.Sleep(wait)
 		}
@@ -807,6 +813,47 @@ func repoScope(path string) string {
 		return "/repos/" + strings.ToLower(parts[1]) + "/" + strings.ToLower(parts[2])
 	}
 	return ""
+}
+
+// anyRepo is the mark for reads that can depend on a repository without
+// naming it in a way the gate can match. No request path can produce it.
+const anyRepo = "/repos/"
+
+// readScope returns the mark that covers a stored read besides the global one.
+// GraphQL reads and /repositories/ID paths carry no repository in the path.
+func readScope(path string, body []byte) string {
+	if path == "/graphql" {
+		return queryScope(body)
+	}
+	if strings.HasPrefix(path, "/repositories/") {
+		return anyRepo
+	}
+	return repoScope(path)
+}
+
+// queryScope returns the scope of a GraphQL read that selects exactly one
+// repository, named by its variables, as the CLI's own queries do. Any other
+// query can depend on every repository.
+func queryScope(body []byte) string {
+	var q struct {
+		Query     string
+		Variables map[string]any
+	}
+	if json.Unmarshal(body, &q) != nil || strings.Count(q.Query, "repository(") != 1 {
+		return anyRepo
+	}
+	owner, _ := q.Variables["owner"].(string)
+	name, _ := q.Variables["name"].(string)
+	if repo, ok := q.Variables["repo"].(string); ok {
+		if name != "" && name != repo {
+			return anyRepo
+		}
+		name = repo
+	}
+	if owner == "" || name == "" || strings.Contains(owner+name, "/") {
+		return anyRepo
+	}
+	return repoScope("/repos/" + owner + "/" + name)
 }
 
 // markWrite records a write's time — under its repo scope, or under the
